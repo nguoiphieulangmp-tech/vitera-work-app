@@ -11,9 +11,10 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'vitera-db.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
+const DB_STORE_KEY = 'vitera_work_main_v2';
 
 // =========================================================
-// PASSWORD HASHING (Node built-in scrypt)
+// PASSWORD HASHING & SIGNED SESSION TOKENS (SURVIVE RESTARTS)
 // =========================================================
 function hashPassword(password, saltHex) {
   const salt = saltHex || crypto.randomBytes(16).toString('hex');
@@ -28,6 +29,50 @@ function verifyPassword(password, storedHash) {
   const storedBuf = Buffer.from(keyHex, 'hex');
   if (derived.length !== storedBuf.length) return false;
   return crypto.timingSafeEqual(derived, storedBuf);
+}
+
+function b64urlEncode(input) {
+  return Buffer.from(input).toString('base64url');
+}
+
+function b64urlDecode(str) {
+  return Buffer.from(str, 'base64url').toString('utf8');
+}
+
+function getSigningSecret() {
+  return process.env.AUTH_SECRET || (db && db.authSecret) || 'vitera-fallback-secret';
+}
+
+function signToken(user) {
+  const payload = {
+    uid: user.id,
+    tv: Number(user.tokenVersion || 1),
+    exp: Date.now() + SESSION_TTL_MS,
+    jti: crypto.randomBytes(8).toString('hex')
+  };
+  const body = b64urlEncode(JSON.stringify(payload));
+  const sig = crypto.createHmac('sha256', getSigningSecret()).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+
+function verifySignedToken(token) {
+  if (!token || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  const expected = crypto.createHmac('sha256', getSigningSecret()).update(body).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+  try {
+    const payload = JSON.parse(b64urlDecode(body));
+    if (!payload || !payload.uid || typeof payload.exp !== 'number' || payload.exp < Date.now()) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
 }
 
 // =========================================================
@@ -52,13 +97,8 @@ function addMonthsStr(isoDate, months) {
   return `${y}-${m}-${day}`;
 }
 
-function todayStr() {
-  return dateOffsetStr(0);
-}
-
-function nowIso() {
-  return new Date().toISOString();
-}
+function todayStr() { return dateOffsetStr(0); }
+function nowIso() { return new Date().toISOString(); }
 
 // =========================================================
 // SEED DATABASE (03 MANAGERS + 06 EMPLOYEES + TASKS)
@@ -79,6 +119,7 @@ function buildSeedDb() {
       colorVar: '--primary',
       active: true,
       mustChangePassword: false,
+      tokenVersion: 1,
       lastLoginAt: null,
       createdAt: nowIso()
     },
@@ -96,6 +137,7 @@ function buildSeedDb() {
       colorVar: '--chart-3',
       active: true,
       mustChangePassword: false,
+      tokenVersion: 1,
       lastLoginAt: null,
       createdAt: nowIso()
     },
@@ -113,6 +155,7 @@ function buildSeedDb() {
       colorVar: '--chart-6',
       active: true,
       mustChangePassword: false,
+      tokenVersion: 1,
       lastLoginAt: null,
       createdAt: nowIso()
     },
@@ -129,6 +172,7 @@ function buildSeedDb() {
       colorVar: '--chart-1',
       active: true,
       mustChangePassword: false,
+      tokenVersion: 1,
       lastLoginAt: null,
       createdAt: nowIso()
     },
@@ -145,6 +189,7 @@ function buildSeedDb() {
       colorVar: '--chart-2',
       active: true,
       mustChangePassword: false,
+      tokenVersion: 1,
       lastLoginAt: null,
       createdAt: nowIso()
     },
@@ -161,6 +206,7 @@ function buildSeedDb() {
       colorVar: '--chart-3',
       active: true,
       mustChangePassword: false,
+      tokenVersion: 1,
       lastLoginAt: null,
       createdAt: nowIso()
     },
@@ -177,6 +223,7 @@ function buildSeedDb() {
       colorVar: '--chart-4',
       active: true,
       mustChangePassword: false,
+      tokenVersion: 1,
       lastLoginAt: null,
       createdAt: nowIso()
     },
@@ -193,6 +240,7 @@ function buildSeedDb() {
       colorVar: '--chart-5',
       active: true,
       mustChangePassword: false,
+      tokenVersion: 1,
       lastLoginAt: null,
       createdAt: nowIso()
     },
@@ -209,6 +257,7 @@ function buildSeedDb() {
       colorVar: '--chart-6',
       active: true,
       mustChangePassword: false,
+      tokenVersion: 1,
       lastLoginAt: null,
       createdAt: nowIso()
     }
@@ -406,6 +455,8 @@ function buildSeedDb() {
   ];
 
   return {
+    revision: 1,
+    authSecret: crypto.randomBytes(32).toString('hex'),
     nextTaskNum: 109,
     departments,
     users,
@@ -433,43 +484,179 @@ function buildSeedDb() {
   };
 }
 
+function normalizeDb(raw) {
+  const seed = buildSeedDb();
+  const merged = {
+    revision: typeof raw.revision === 'number' ? raw.revision : 1,
+    authSecret: raw.authSecret || seed.authSecret,
+    nextTaskNum: typeof raw.nextTaskNum === 'number' ? raw.nextTaskNum : seed.nextTaskNum,
+    departments: Array.isArray(raw.departments) && raw.departments.length ? raw.departments : seed.departments,
+    users: Array.isArray(raw.users) && raw.users.length ? raw.users.map(u => ({ ...u, tokenVersion: Number(u.tokenVersion || 1) })) : seed.users,
+    tasks: Array.isArray(raw.tasks) ? raw.tasks : seed.tasks,
+    activities: Array.isArray(raw.activities) ? raw.activities : [],
+    settings: { ...seed.settings, ...(raw.settings || {}) },
+    zaloConfig: { ...seed.zaloConfig, ...(raw.zaloConfig || {}) },
+    zaloLogs: Array.isArray(raw.zaloLogs) ? raw.zaloLogs : []
+  };
+  return merged;
+}
+
 // =========================================================
-// PERSISTENCE & SESSION STORE
+// DURABLE STORAGE ADAPTER (POSTGRESQL -> UPSTASH -> LOCAL FILE)
 // =========================================================
+let pgPool = null;
+let storageMode = 'file';
+let writeQueue = Promise.resolve();
+
+function getStorageInfo() {
+  const isRender = Boolean(process.env.RENDER || process.env.RENDER_SERVICE_ID);
+  const hasDisk = Boolean(process.env.RENDER_PERSISTENT_DISK || (DATA_DIR !== path.join(__dirname, 'data')));
+  if (storageMode === 'postgres') {
+    return { mode: 'postgres', label: 'Cloud DB PostgreSQL (Vĩnh viễn)', persistent: true, isEphemeralWarning: false };
+  }
+  if (storageMode === 'upstash') {
+    return { mode: 'upstash', label: 'Cloud DB Upstash (Vĩnh viễn)', persistent: true, isEphemeralWarning: false };
+  }
+  return {
+    mode: 'file',
+    label: isRender && !hasDisk ? 'Lưu tạm Render (Cần gắn DB)' : 'Lưu ổ đĩa nội bộ',
+    persistent: !(isRender && !hasDisk),
+    isEphemeralWarning: Boolean(isRender && !hasDisk)
+  };
+}
+
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
 }
 
-function loadDb() {
-  ensureDataDir();
-  if (fs.existsSync(DB_FILE)) {
-    try {
-      const raw = fs.readFileSync(DB_FILE, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.tasks)) {
-        return parsed;
-      }
-    } catch (err) {
-      console.error('Failed to read DB file, recreating seed DB:', err.message);
-    }
-  }
-  const seed = buildSeedDb();
-  saveDb(seed);
-  return seed;
-}
-
-function saveDb(database) {
+function saveToFile(database) {
   ensureDataDir();
   const tmp = DB_FILE + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(database, null, 2), 'utf8');
   fs.renameSync(tmp, DB_FILE);
 }
 
-let db = loadDb();
-const sessions = new Map(); // token -> { userId, expiresAt }
-const sseClients = new Set(); // { res, userId }
+function loadFromFile() {
+  ensureDataDir();
+  if (!fs.existsSync(DB_FILE)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+    if (raw && Array.isArray(raw.users) && Array.isArray(raw.tasks)) return raw;
+  } catch (err) {
+    console.error('Failed to parse local DB file:', err.message);
+  }
+  return null;
+}
+
+async function upstashRequest(commandArr) {
+  const baseUrl = process.env.UPSTASH_REDIS_REST_URL.replace(/\/$/, '');
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const res = await fetch(baseUrl, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(commandArr)
+  });
+  if (!res.ok) throw new Error(`Upstash HTTP ${res.status}`);
+  return res.json();
+}
+
+async function initStorageAndLoadDb() {
+  // 1. Try PostgreSQL (Neon / Supabase / Render Postgres)
+  const dbUrl = (process.env.DATABASE_URL || '').trim();
+  if (dbUrl) {
+    try {
+      const { Pool } = require('pg');
+      const isLocal = /localhost|127\.0\.0\.1/.test(dbUrl);
+      pgPool = new Pool({
+        connectionString: dbUrl,
+        ssl: isLocal ? false : { rejectUnauthorized: false },
+        max: 5,
+        idleTimeoutMillis: 30000
+      });
+      await pgPool.query(`
+        CREATE TABLE IF NOT EXISTS vitera_store (
+          store_key TEXT PRIMARY KEY,
+          payload JSONB NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      storageMode = 'postgres';
+      const res = await pgPool.query('SELECT payload FROM vitera_store WHERE store_key = $1', [DB_STORE_KEY]);
+      if (res.rows.length > 0 && res.rows[0].payload) {
+        console.log('[Storage] Loaded persistent DB from PostgreSQL');
+        return normalizeDb(res.rows[0].payload);
+      }
+      const initial = normalizeDb(loadFromFile() || buildSeedDb());
+      await pgPool.query(
+        'INSERT INTO vitera_store (store_key, payload, updated_at) VALUES ($1, $2::jsonb, NOW()) ON CONFLICT (store_key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()',
+        [DB_STORE_KEY, JSON.stringify(initial)]
+      );
+      console.log('[Storage] Initialized new persistent DB in PostgreSQL');
+      return initial;
+    } catch (err) {
+      console.error('[Storage] PostgreSQL init failed, falling back:', err.message);
+      pgPool = null;
+    }
+  }
+
+  // 2. Try Upstash Redis REST
+  if (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) {
+    try {
+      const resp = await upstashRequest(['GET', DB_STORE_KEY]);
+      storageMode = 'upstash';
+      if (resp && resp.result) {
+        const parsed = typeof resp.result === 'string' ? JSON.parse(resp.result) : resp.result;
+        console.log('[Storage] Loaded persistent DB from Upstash Redis');
+        return normalizeDb(parsed);
+      }
+      const initial = normalizeDb(loadFromFile() || buildSeedDb());
+      await upstashRequest(['SET', DB_STORE_KEY, JSON.stringify(initial)]);
+      console.log('[Storage] Initialized new persistent DB in Upstash Redis');
+      return initial;
+    } catch (err) {
+      console.error('[Storage] Upstash init failed, falling back to file:', err.message);
+    }
+  }
+
+  // 3. Fallback: Local disk file
+  storageMode = 'file';
+  const existing = loadFromFile();
+  if (existing) {
+    console.log('[Storage] Loaded DB from local file:', DB_FILE);
+    return normalizeDb(existing);
+  }
+  const seed = buildSeedDb();
+  saveToFile(seed);
+  console.log('[Storage] Created new DB at local file:', DB_FILE);
+  return seed;
+}
+
+function persistDb() {
+  const snapshot = JSON.stringify(db);
+  // Always keep a local copy as warm cache
+  try { saveToFile(db); } catch {}
+
+  writeQueue = writeQueue.then(async () => {
+    if (storageMode === 'postgres' && pgPool) {
+      await pgPool.query(
+        'INSERT INTO vitera_store (store_key, payload, updated_at) VALUES ($1, $2::jsonb, NOW()) ON CONFLICT (store_key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()',
+        [DB_STORE_KEY, snapshot]
+      );
+    } else if (storageMode === 'upstash') {
+      await upstashRequest(['SET', DB_STORE_KEY, snapshot]);
+    }
+  }).catch(err => {
+    console.error('[Storage] Persist error:', err.message);
+  });
+
+  return writeQueue;
+}
+
+let db = null;
+const revokedJtis = new Set();
+const sseClients = new Set(); // { res, userId, clientId }
 
 function isManagerRole(roleType) {
   return roleType === 'super_admin' || roleType === 'manager';
@@ -504,20 +691,7 @@ function addActivity(actorId, text) {
     text,
     time: nowIso()
   });
-  if (db.activities.length > 50) {
-    db.activities = db.activities.slice(0, 50);
-  }
-}
-
-function broadcastUpdate(reason) {
-  const payload = `data: ${JSON.stringify({ type: 'sync', reason, ts: Date.now() })}\n\n`;
-  for (const client of sseClients) {
-    try {
-      client.res.write(payload);
-    } catch {
-      sseClients.delete(client);
-    }
-  }
+  if (db.activities.length > 50) db.activities = db.activities.slice(0, 50);
 }
 
 function getOnlineUserIds() {
@@ -526,6 +700,33 @@ function getOnlineUserIds() {
     if (c.userId) set.add(c.userId);
   }
   return Array.from(set);
+}
+
+function getOnlineDeviceCount() {
+  return sseClients.size;
+}
+
+async function commitAndBroadcast(meta) {
+  db.revision = Number(db.revision || 1) + 1;
+  await persistDb();
+  const payload = `data: ${JSON.stringify({
+    type: 'sync',
+    revision: db.revision,
+    reason: meta.reason || 'updated',
+    actorId: meta.actorId || '',
+    actorName: meta.actorName || '',
+    taskId: meta.taskId || '',
+    onlineUserIds: getOnlineUserIds(),
+    onlineDevices: getOnlineDeviceCount(),
+    ts: Date.now()
+  })}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.res.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
 }
 
 // =========================================================
@@ -578,37 +779,21 @@ function readJsonBody(req, maxBytes = 8 * 1024 * 1024) {
 
 function extractToken(req, urlObj) {
   const authHeader = req.headers.authorization || '';
-  if (authHeader.startsWith('Bearer ')) {
-    return authHeader.slice(7).trim();
-  }
+  if (authHeader.startsWith('Bearer ')) return authHeader.slice(7).trim();
   const queryToken = urlObj.searchParams.get('token');
-  if (queryToken) return queryToken.trim();
-  return '';
+  return queryToken ? queryToken.trim() : '';
 }
 
 function authenticate(req, urlObj) {
   const token = extractToken(req, urlObj);
   if (!token) return null;
-  const sess = sessions.get(token);
-  if (!sess) return null;
-  if (sess.expiresAt < Date.now()) {
-    sessions.delete(token);
-    return null;
-  }
-  const user = db.users.find(u => u.id === sess.userId);
-  if (!user || user.active === false) {
-    sessions.delete(token);
-    return null;
-  }
-  return { user, token };
-}
-
-function revokeUserSessions(userId) {
-  for (const [tok, sess] of sessions.entries()) {
-    if (sess.userId === userId) {
-      sessions.delete(tok);
-    }
-  }
+  const payload = verifySignedToken(token);
+  if (!payload) return null;
+  if (payload.jti && revokedJtis.has(payload.jti)) return null;
+  const user = db.users.find(u => u.id === payload.uid);
+  if (!user || user.active === false) return null;
+  if (Number(user.tokenVersion || 1) !== Number(payload.tv || 1)) return null;
+  return { user, token, payload };
 }
 
 // =========================================================
@@ -619,17 +804,22 @@ async function handleApi(req, res, urlObj) {
   const method = req.method;
 
   if (pathname === '/api/health' && method === 'GET') {
-    return sendJson(res, 200, { ok: true, app: 'Vitera Work', time: nowIso() });
+    return sendJson(res, 200, {
+      ok: true,
+      app: 'Vitera Work',
+      revision: db.revision,
+      storage: getStorageInfo(),
+      onlineDevices: getOnlineDeviceCount(),
+      time: nowIso()
+    });
   }
 
   // --- LOGIN ---
   if (pathname === '/api/auth/login' && method === 'POST') {
     let body;
-    try {
-      body = await readJsonBody(req, 64 * 1024);
-    } catch {
-      return sendJson(res, 400, { error: 'Dữ liệu đăng nhập không hợp lệ' });
-    }
+    try { body = await readJsonBody(req, 64 * 1024); }
+    catch { return sendJson(res, 400, { error: 'Dữ liệu đăng nhập không hợp lệ' }); }
+
     const username = String(body.username || '').trim().toLowerCase();
     const password = String(body.password || '');
     if (!username || !password) {
@@ -644,44 +834,42 @@ async function handleApi(req, res, urlObj) {
     }
 
     user.lastLoginAt = nowIso();
-    saveDb(db);
+    await persistDb();
 
-    const token = crypto.randomBytes(32).toString('hex');
-    sessions.set(token, { userId: user.id, expiresAt: Date.now() + SESSION_TTL_MS });
+    const token = signToken(user);
     return sendJson(res, 200, {
       token,
-      user: sanitizeUser(user, true)
+      user: sanitizeUser(user, true),
+      storage: getStorageInfo()
     });
   }
 
-  // All remaining routes require authentication
+  // Authenticated routes
   const authCtx = authenticate(req, urlObj);
   if (!authCtx) {
     return sendJson(res, 401, { error: 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.' });
   }
-  const { user: currentUser, token: currentToken } = authCtx;
+  const { user: currentUser, payload: tokenPayload } = authCtx;
   const isMgr = isManagerRole(currentUser.roleType);
   const isSuper = currentUser.roleType === 'super_admin';
 
   // --- LOGOUT ---
   if (pathname === '/api/auth/logout' && method === 'POST') {
-    sessions.delete(currentToken);
+    if (tokenPayload.jti) revokedJtis.add(tokenPayload.jti);
     return sendJson(res, 200, { ok: true });
   }
 
   // --- ME ---
   if (pathname === '/api/auth/me' && method === 'GET') {
-    return sendJson(res, 200, { user: sanitizeUser(currentUser, true) });
+    return sendJson(res, 200, { user: sanitizeUser(currentUser, true), storage: getStorageInfo() });
   }
 
   // --- SELF CHANGE PASSWORD ---
   if (pathname === '/api/auth/change-password' && method === 'POST') {
     let body;
-    try {
-      body = await readJsonBody(req, 64 * 1024);
-    } catch {
-      return sendJson(res, 400, { error: 'Dữ liệu không hợp lệ' });
-    }
+    try { body = await readJsonBody(req, 64 * 1024); }
+    catch { return sendJson(res, 400, { error: 'Dữ liệu không hợp lệ' }); }
+
     const currentPassword = String(body.currentPassword || '');
     const newPassword = String(body.newPassword || '');
     if (!verifyPassword(currentPassword, currentUser.passwordHash)) {
@@ -692,29 +880,51 @@ async function handleApi(req, res, urlObj) {
     }
     currentUser.passwordHash = hashPassword(newPassword);
     currentUser.mustChangePassword = false;
+    currentUser.tokenVersion = Number(currentUser.tokenVersion || 1) + 1;
     addActivity(currentUser.id, 'đổi mật khẩu đăng nhập');
-    saveDb(db);
-    return sendJson(res, 200, { ok: true, user: sanitizeUser(currentUser, true) });
+    await commitAndBroadcast({ reason: 'password_changed', actorId: currentUser.id, actorName: currentUser.name });
+
+    const refreshedToken = signToken(currentUser);
+    return sendJson(res, 200, { ok: true, token: refreshedToken, user: sanitizeUser(currentUser, true) });
   }
 
   // --- SSE LIVE STREAM ---
   if (pathname === '/api/events' && method === 'GET') {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      Connection: 'keep-alive'
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no'
     });
-    res.write(`data: ${JSON.stringify({ type: 'connected', ts: Date.now() })}\n\n`);
-    const client = { res, userId: currentUser.id };
+    const client = { res, userId: currentUser.id, clientId: crypto.randomBytes(6).toString('hex') };
     sseClients.add(client);
-    const keepAlive = setInterval(() => {
-      try {
-        res.write(': ping\n\n');
-      } catch {
-        clearInterval(keepAlive);
-        sseClients.delete(client);
+
+    res.write(`data: ${JSON.stringify({
+      type: 'connected',
+      revision: db.revision,
+      onlineUserIds: getOnlineUserIds(),
+      onlineDevices: getOnlineDeviceCount(),
+      ts: Date.now()
+    })}\n\n`);
+
+    // Notify other devices of updated online presence
+    const presPayload = `data: ${JSON.stringify({
+      type: 'presence',
+      onlineUserIds: getOnlineUserIds(),
+      onlineDevices: getOnlineDeviceCount(),
+      ts: Date.now()
+    })}\n\n`;
+    for (const c of sseClients) {
+      if (c !== client) {
+        try { c.res.write(presPayload); } catch { sseClients.delete(c); }
       }
-    }, 25000);
+    }
+
+    const keepAlive = setInterval(() => {
+      try { res.write(': ping\n\n'); }
+      catch { clearInterval(keepAlive); sseClients.delete(client); }
+    }, 15000);
+
     req.on('close', () => {
       clearInterval(keepAlive);
       sseClients.delete(client);
@@ -722,13 +932,27 @@ async function handleApi(req, res, urlObj) {
     return;
   }
 
-  // --- WORKSPACE STATE ---
+  // --- WORKSPACE STATE (Supports conditional ?since=<revision>) ---
   if (pathname === '/api/state' && method === 'GET') {
+    const sinceParam = urlObj.searchParams.get('since');
+    if (sinceParam !== null && Number(sinceParam) === Number(db.revision)) {
+      return sendJson(res, 200, {
+        unchanged: true,
+        revision: db.revision,
+        onlineUserIds: getOnlineUserIds(),
+        onlineDevices: getOnlineDeviceCount(),
+        storage: getStorageInfo()
+      });
+    }
+
     const visibleTasks = isMgr || (db.settings && db.settings.employeeSeeCompanyTasks)
       ? db.tasks
       : db.tasks.filter(t => t.assigneeId === currentUser.id || t.createdBy === currentUser.id);
 
     return sendJson(res, 200, {
+      unchanged: false,
+      revision: db.revision,
+      storage: getStorageInfo(),
       currentUser: sanitizeUser(currentUser, true),
       nextTaskNum: db.nextTaskNum,
       departments: db.departments,
@@ -738,7 +962,8 @@ async function handleApi(req, res, urlObj) {
       settings: db.settings,
       zaloConfig: db.zaloConfig,
       zaloLogs: db.zaloLogs.slice(0, 30),
-      onlineUserIds: getOnlineUserIds()
+      onlineUserIds: getOnlineUserIds(),
+      onlineDevices: getOnlineDeviceCount()
     });
   }
 
@@ -748,11 +973,9 @@ async function handleApi(req, res, urlObj) {
       return sendJson(res, 403, { error: 'Chỉ Ban Quản lý mới có quyền tạo công việc mới' });
     }
     let body;
-    try {
-      body = await readJsonBody(req);
-    } catch {
-      return sendJson(res, 400, { error: 'Dữ liệu công việc không hợp lệ' });
-    }
+    try { body = await readJsonBody(req); }
+    catch { return sendJson(res, 400, { error: 'Dữ liệu công việc không hợp lệ' }); }
+
     const title = String(body.title || '').trim();
     if (!title) return sendJson(res, 400, { error: 'Tiêu đề công việc không được để trống' });
 
@@ -786,9 +1009,8 @@ async function handleApi(req, res, urlObj) {
 
     db.tasks.unshift(newTask);
     addActivity(currentUser.id, `tạo công việc mới ${newTask.id}: ${newTask.title}`);
-    saveDb(db);
-    broadcastUpdate('task_created');
-    return sendJson(res, 201, { task: newTask });
+    await commitAndBroadcast({ reason: 'task_created', actorId: currentUser.id, actorName: currentUser.name, taskId: newTask.id });
+    return sendJson(res, 201, { task: newTask, revision: db.revision });
   }
 
   // --- TASK BY ID ---
@@ -804,11 +1026,8 @@ async function handleApi(req, res, urlObj) {
 
     if (method === 'PUT') {
       let body;
-      try {
-        body = await readJsonBody(req);
-      } catch {
-        return sendJson(res, 400, { error: 'Dữ liệu cập nhật không hợp lệ' });
-      }
+      try { body = await readJsonBody(req); }
+      catch { return sendJson(res, 400, { error: 'Dữ liệu cập nhật không hợp lệ' }); }
 
       const prevStatus = task.status;
       if (body.status && ['todo', 'in_progress', 'review', 'done'].includes(body.status)) {
@@ -845,7 +1064,6 @@ async function handleApi(req, res, urlObj) {
 
       task.updatedAt = nowIso();
 
-      // Recurring task auto-generation when marked done
       let spawnedTask = null;
       if (prevStatus !== 'done' && task.status === 'done' && task.repeat && task.repeat !== 'none') {
         let nextDue = todayStr();
@@ -867,16 +1085,17 @@ async function handleApi(req, res, urlObj) {
         db.tasks.unshift(spawnedTask);
       }
 
-      if (prevStatus !== task.status) {
-        const statusLabels = { todo: 'Cần làm', in_progress: 'Đang thực hiện', review: 'Chờ duyệt', done: 'Hoàn thành' };
-        addActivity(currentUser.id, `chuyển ${task.id} sang ${statusLabels[task.status] || task.status}`);
-      } else {
-        addActivity(currentUser.id, `cập nhật công việc ${task.id}`);
+      if (!body.silent) {
+        if (prevStatus !== task.status) {
+          const statusLabels = { todo: 'Cần làm', in_progress: 'Đang thực hiện', review: 'Chờ duyệt', done: 'Hoàn thành' };
+          addActivity(currentUser.id, `chuyển ${task.id} sang ${statusLabels[task.status] || task.status}`);
+        } else {
+          addActivity(currentUser.id, `cập nhật công việc ${task.id}`);
+        }
       }
 
-      saveDb(db);
-      broadcastUpdate('task_updated');
-      return sendJson(res, 200, { task, spawnedTask });
+      await commitAndBroadcast({ reason: 'task_updated', actorId: currentUser.id, actorName: currentUser.name, taskId: task.id });
+      return sendJson(res, 200, { task, spawnedTask, revision: db.revision });
     }
 
     if (method === 'DELETE') {
@@ -885,9 +1104,8 @@ async function handleApi(req, res, urlObj) {
       }
       db.tasks = db.tasks.filter(t => t.id !== taskId);
       addActivity(currentUser.id, `xóa công việc ${taskId}`);
-      saveDb(db);
-      broadcastUpdate('task_deleted');
-      return sendJson(res, 200, { ok: true });
+      await commitAndBroadcast({ reason: 'task_deleted', actorId: currentUser.id, actorName: currentUser.name, taskId });
+      return sendJson(res, 200, { ok: true, revision: db.revision });
     }
   }
 
@@ -897,41 +1115,30 @@ async function handleApi(req, res, urlObj) {
     const taskId = decodeURIComponent(commentMatch[1]);
     const task = db.tasks.find(t => t.id === taskId);
     if (!task) return sendJson(res, 404, { error: 'Không tìm thấy công việc' });
+
     let body;
-    try {
-      body = await readJsonBody(req, 64 * 1024);
-    } catch {
-      return sendJson(res, 400, { error: 'Dữ liệu bình luận không hợp lệ' });
-    }
+    try { body = await readJsonBody(req, 64 * 1024); }
+    catch { return sendJson(res, 400, { error: 'Dữ liệu bình luận không hợp lệ' }); }
+
     const text = String(body.text || '').trim();
     if (!text) return sendJson(res, 400, { error: 'Nội dung bình luận trống' });
 
     if (!Array.isArray(task.comments)) task.comments = [];
-    const comment = {
-      id: 'cm-' + Date.now(),
-      authorId: currentUser.id,
-      text,
-      createdAt: nowIso()
-    };
+    const comment = { id: 'cm-' + Date.now(), authorId: currentUser.id, text, createdAt: nowIso() };
     task.comments.push(comment);
     task.updatedAt = nowIso();
     addActivity(currentUser.id, `bình luận trong ${task.id}`);
-    saveDb(db);
-    broadcastUpdate('comment_added');
-    return sendJson(res, 201, { comment, task });
+    await commitAndBroadcast({ reason: 'comment_added', actorId: currentUser.id, actorName: currentUser.name, taskId: task.id });
+    return sendJson(res, 201, { comment, task, revision: db.revision });
   }
 
   // --- USER ACCOUNT MANAGEMENT (MANAGERS ONLY) ---
   if (pathname === '/api/users' && method === 'POST') {
-    if (!isMgr) {
-      return sendJson(res, 403, { error: 'Chỉ Ban Quản lý mới được cấp tài khoản nhân viên' });
-    }
+    if (!isMgr) return sendJson(res, 403, { error: 'Chỉ Ban Quản lý mới được cấp tài khoản nhân viên' });
     let body;
-    try {
-      body = await readJsonBody(req, 64 * 1024);
-    } catch {
-      return sendJson(res, 400, { error: 'Dữ liệu tài khoản không hợp lệ' });
-    }
+    try { body = await readJsonBody(req, 64 * 1024); }
+    catch { return sendJson(res, 400, { error: 'Dữ liệu tài khoản không hợp lệ' }); }
+
     const name = String(body.name || '').trim();
     const title = String(body.title || '').trim();
     const username = String(body.username || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
@@ -939,7 +1146,7 @@ async function handleApi(req, res, urlObj) {
     const dept = String(body.dept || db.departments[0] || 'Kinh doanh');
 
     if (!name || !title) return sendJson(res, 400, { error: 'Vui lòng nhập đầy đủ họ tên và chức danh' });
-    if (username.length < 3) return sendJson(res, 400, { error: 'Tên đăng nhập phải có ít nhất 3 ký tự (chữ không dấu, số, dấu chấm hoặc gạch dưới)' });
+    if (username.length < 3) return sendJson(res, 400, { error: 'Tên đăng nhập tối thiểu 3 ký tự (chữ không dấu, số, . hoặc _)' });
     if (password.length < 6) return sendJson(res, 400, { error: 'Mật khẩu phải có ít nhất 6 ký tự' });
     if (db.users.some(u => u.username.toLowerCase() === username)) {
       return sendJson(res, 409, { error: `Tên đăng nhập "${username}" đã tồn tại` });
@@ -959,21 +1166,19 @@ async function handleApi(req, res, urlObj) {
       colorVar: avatarVars[db.users.length % avatarVars.length],
       active: true,
       mustChangePassword: Boolean(body.mustChangePassword),
+      tokenVersion: 1,
       lastLoginAt: null,
       createdAt: nowIso()
     };
     db.users.push(newUser);
     addActivity(currentUser.id, `tạo tài khoản "${newUser.username}" cho ${newUser.name}`);
-    saveDb(db);
-    broadcastUpdate('user_created');
-    return sendJson(res, 201, { user: sanitizeUser(newUser, true) });
+    await commitAndBroadcast({ reason: 'user_created', actorId: currentUser.id, actorName: currentUser.name });
+    return sendJson(res, 201, { user: sanitizeUser(newUser, true), revision: db.revision });
   }
 
   const userMatch = pathname.match(/^\/api\/users\/([^/]+)$/);
   if (userMatch) {
-    if (!isMgr) {
-      return sendJson(res, 403, { error: 'Chỉ Ban Quản lý mới có quyền quản trị tài khoản' });
-    }
+    if (!isMgr) return sendJson(res, 403, { error: 'Chỉ Ban Quản lý mới có quyền quản trị tài khoản' });
     const targetId = decodeURIComponent(userMatch[1]);
     const target = db.users.find(u => u.id === targetId);
     if (!target) return sendJson(res, 404, { error: 'Không tìm thấy tài khoản' });
@@ -985,11 +1190,8 @@ async function handleApi(req, res, urlObj) {
 
     if (method === 'PUT') {
       let body;
-      try {
-        body = await readJsonBody(req, 64 * 1024);
-      } catch {
-        return sendJson(res, 400, { error: 'Dữ liệu không hợp lệ' });
-      }
+      try { body = await readJsonBody(req, 64 * 1024); }
+      catch { return sendJson(res, 400, { error: 'Dữ liệu không hợp lệ' }); }
 
       if (typeof body.name === 'string' && body.name.trim()) target.name = body.name.trim();
       if (typeof body.title === 'string' && body.title.trim()) target.title = body.title.trim();
@@ -999,24 +1201,20 @@ async function handleApi(req, res, urlObj) {
 
       if (typeof body.username === 'string' && body.username.trim()) {
         const cleanUser = body.username.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
-        if (cleanUser.length < 3) {
-          return sendJson(res, 400, { error: 'Tên đăng nhập tối thiểu 3 ký tự' });
-        }
+        if (cleanUser.length < 3) return sendJson(res, 400, { error: 'Tên đăng nhập tối thiểu 3 ký tự' });
         if (db.users.some(u => u.id !== target.id && u.username.toLowerCase() === cleanUser)) {
           return sendJson(res, 409, { error: `Tên đăng nhập "${cleanUser}" đã được dùng` });
         }
         target.username = cleanUser;
       }
 
+      let refreshedToken = null;
       if (typeof body.newPassword === 'string' && body.newPassword.length > 0) {
-        if (body.newPassword.length < 6) {
-          return sendJson(res, 400, { error: 'Mật khẩu mới tối thiểu 6 ký tự' });
-        }
+        if (body.newPassword.length < 6) return sendJson(res, 400, { error: 'Mật khẩu mới tối thiểu 6 ký tự' });
         target.passwordHash = hashPassword(body.newPassword);
-        if (typeof body.mustChangePassword === 'boolean') {
-          target.mustChangePassword = body.mustChangePassword;
-        }
-        if (target.id !== currentUser.id) revokeUserSessions(target.id);
+        target.tokenVersion = Number(target.tokenVersion || 1) + 1;
+        if (typeof body.mustChangePassword === 'boolean') target.mustChangePassword = body.mustChangePassword;
+        if (target.id === currentUser.id) refreshedToken = signToken(target);
       } else if (typeof body.mustChangePassword === 'boolean') {
         target.mustChangePassword = body.mustChangePassword;
       }
@@ -1026,73 +1224,57 @@ async function handleApi(req, res, urlObj) {
           return sendJson(res, 400, { error: 'Không thể khóa tài khoản Quản lý 1 (Quản trị tối cao)' });
         }
         target.active = body.active;
-        if (!target.active) revokeUserSessions(target.id);
+        if (!target.active) target.tokenVersion = Number(target.tokenVersion || 1) + 1;
       }
 
       addActivity(currentUser.id, `cập nhật tài khoản ${target.name} (${target.username})`);
-      saveDb(db);
-      broadcastUpdate('user_updated');
-      return sendJson(res, 200, { user: sanitizeUser(target, true) });
+      await commitAndBroadcast({ reason: 'user_updated', actorId: currentUser.id, actorName: currentUser.name });
+      return sendJson(res, 200, { user: sanitizeUser(target, true), token: refreshedToken, revision: db.revision });
     }
 
     if (method === 'DELETE') {
-      if (targetIsMgr) {
-        return sendJson(res, 400, { error: 'Không thể xóa 03 tài khoản Quản lý cốt lõi của hệ thống' });
-      }
-      revokeUserSessions(target.id);
+      if (targetIsMgr) return sendJson(res, 400, { error: 'Không thể xóa 03 tài khoản Quản lý cốt lõi của hệ thống' });
       db.users = db.users.filter(u => u.id !== target.id);
       addActivity(currentUser.id, `xóa tài khoản nhân viên ${target.name} (${target.username})`);
-      saveDb(db);
-      broadcastUpdate('user_deleted');
-      return sendJson(res, 200, { ok: true });
+      await commitAndBroadcast({ reason: 'user_deleted', actorId: currentUser.id, actorName: currentUser.name });
+      return sendJson(res, 200, { ok: true, revision: db.revision });
     }
   }
 
-  // --- DEPARTMENTS & SETTINGS (MANAGERS ONLY) ---
+  // --- DEPARTMENTS & SETTINGS ---
   if (pathname === '/api/departments' && method === 'PUT') {
     if (!isMgr) return sendJson(res, 403, { error: 'Chỉ Ban Quản lý mới được chỉnh sửa phòng ban' });
     let body;
-    try {
-      body = await readJsonBody(req, 64 * 1024);
-    } catch {
-      return sendJson(res, 400, { error: 'Dữ liệu không hợp lệ' });
-    }
-    if (!Array.isArray(body.departments) || body.departments.length === 0) {
+    try { body = await readJsonBody(req, 64 * 1024); }
+    catch { return sendJson(res, 400, { error: 'Dữ liệu không hợp lệ' }); }
+    if (!Array.isArray(body.departments) || !body.departments.length) {
       return sendJson(res, 400, { error: 'Cần ít nhất 1 phòng ban' });
     }
     db.departments = body.departments.map(d => String(d).trim()).filter(Boolean);
-    saveDb(db);
-    broadcastUpdate('departments_updated');
-    return sendJson(res, 200, { departments: db.departments });
+    await commitAndBroadcast({ reason: 'departments_updated', actorId: currentUser.id, actorName: currentUser.name });
+    return sendJson(res, 200, { departments: db.departments, revision: db.revision });
   }
 
   if (pathname === '/api/settings' && method === 'PUT') {
     if (!isMgr) return sendJson(res, 403, { error: 'Chỉ Ban Quản lý mới được đổi cài đặt hệ thống' });
     let body;
-    try {
-      body = await readJsonBody(req, 64 * 1024);
-    } catch {
-      return sendJson(res, 400, { error: 'Dữ liệu không hợp lệ' });
-    }
+    try { body = await readJsonBody(req, 64 * 1024); }
+    catch { return sendJson(res, 400, { error: 'Dữ liệu không hợp lệ' }); }
     db.settings = {
       requireManagerApproval: typeof body.requireManagerApproval === 'boolean' ? body.requireManagerApproval : db.settings.requireManagerApproval,
       allowEmployeeCreateTask: typeof body.allowEmployeeCreateTask === 'boolean' ? body.allowEmployeeCreateTask : db.settings.allowEmployeeCreateTask,
       employeeSeeCompanyTasks: typeof body.employeeSeeCompanyTasks === 'boolean' ? body.employeeSeeCompanyTasks : db.settings.employeeSeeCompanyTasks
     };
-    saveDb(db);
-    broadcastUpdate('settings_updated');
-    return sendJson(res, 200, { settings: db.settings });
+    await commitAndBroadcast({ reason: 'settings_updated', actorId: currentUser.id, actorName: currentUser.name });
+    return sendJson(res, 200, { settings: db.settings, revision: db.revision });
   }
 
   // --- ZALO CONFIG & LOGS ---
   if (pathname === '/api/zalo-config' && method === 'PUT') {
     if (!isMgr) return sendJson(res, 403, { error: 'Chỉ Ban Quản lý mới được cấu hình Zalo 07:30' });
     let body;
-    try {
-      body = await readJsonBody(req, 64 * 1024);
-    } catch {
-      return sendJson(res, 400, { error: 'Dữ liệu không hợp lệ' });
-    }
+    try { body = await readJsonBody(req, 64 * 1024); }
+    catch { return sendJson(res, 400, { error: 'Dữ liệu không hợp lệ' }); }
     if (body.zaloConfig && typeof body.zaloConfig === 'object') {
       db.zaloConfig = { ...db.zaloConfig, ...body.zaloConfig };
     }
@@ -1100,19 +1282,31 @@ async function handleApi(req, res, urlObj) {
       db.zaloLogs.unshift(body.newLog);
       if (db.zaloLogs.length > 30) db.zaloLogs = db.zaloLogs.slice(0, 30);
     }
-    saveDb(db);
-    broadcastUpdate('zalo_updated');
-    return sendJson(res, 200, { zaloConfig: db.zaloConfig, zaloLogs: db.zaloLogs });
+    await commitAndBroadcast({ reason: 'zalo_updated', actorId: currentUser.id, actorName: currentUser.name });
+    return sendJson(res, 200, { zaloConfig: db.zaloConfig, zaloLogs: db.zaloLogs, revision: db.revision });
   }
 
-  // --- BACKUP / EXPORT JSON (MANAGERS ONLY) ---
+  // --- BACKUP / RESTORE JSON ---
   if (pathname === '/api/export/json' && method === 'GET') {
     if (!isMgr) return sendJson(res, 403, { error: 'Chỉ Ban Quản lý mới có quyền sao lưu dữ liệu' });
-    return sendJson(res, 200, {
-      exportedAt: nowIso(),
-      company: 'Công ty TNHH Vitera',
-      data: db
-    });
+    return sendJson(res, 200, { exportedAt: nowIso(), company: 'Công ty TNHH Vitera', data: db });
+  }
+
+  if (pathname === '/api/import/json' && method === 'POST') {
+    if (!isSuper) return sendJson(res, 403, { error: 'Chỉ Quản lý 1 (Quản trị tối cao) mới có quyền khôi phục bản sao lưu' });
+    let body;
+    try { body = await readJsonBody(req, 12 * 1024 * 1024); }
+    catch { return sendJson(res, 400, { error: 'Tệp sao lưu không hợp lệ' }); }
+    const incoming = body && body.data ? body.data : body;
+    if (!incoming || !Array.isArray(incoming.users) || !Array.isArray(incoming.tasks)) {
+      return sendJson(res, 400, { error: 'Định dạng JSON không đúng cấu trúc Vitera Work' });
+    }
+    const prevSecret = db.authSecret;
+    db = normalizeDb(incoming);
+    db.authSecret = db.authSecret || prevSecret;
+    addActivity(currentUser.id, 'khôi phục toàn bộ dữ liệu từ bản sao lưu JSON');
+    await commitAndBroadcast({ reason: 'db_restored', actorId: currentUser.id, actorName: currentUser.name });
+    return sendJson(res, 200, { ok: true, revision: db.revision });
   }
 
   return sendJson(res, 404, { error: 'Không tìm thấy API' });
@@ -1130,7 +1324,7 @@ function serveStatic(req, res, urlObj) {
   if (!fullPath.startsWith(PUBLIC_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
     const fallback = path.join(PUBLIC_DIR, 'index.html');
     if (fs.existsSync(fallback)) {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
       return fs.createReadStream(fallback).pipe(res);
     }
     res.writeHead(404);
@@ -1145,21 +1339,30 @@ function serveStatic(req, res, urlObj) {
 }
 
 // =========================================================
-// START SERVER
+// BOOT SERVER AFTER DURABLE STORAGE LOADS
 // =========================================================
-const server = http.createServer((req, res) => {
-  const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  if (urlObj.pathname.startsWith('/api/')) {
-    handleApi(req, res, urlObj).catch(err => {
-      console.error('API Error:', err);
-      sendJson(res, 500, { error: 'Lỗi hệ thống nội bộ' });
-    });
-  } else {
-    serveStatic(req, res, urlObj);
-  }
-});
+async function start() {
+  db = await initStorageAndLoadDb();
+  const server = http.createServer((req, res) => {
+    const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    if (urlObj.pathname.startsWith('/api/')) {
+      handleApi(req, res, urlObj).catch(err => {
+        console.error('API Error:', err);
+        sendJson(res, 500, { error: 'Lỗi hệ thống nội bộ' });
+      });
+    } else {
+      serveStatic(req, res, urlObj);
+    }
+  });
 
-server.listen(PORT, HOST, () => {
-  console.log(`Vitera Work PWA server đang chạy tại http://${HOST}:${PORT}`);
-  console.log(`Dữ liệu lưu tại: ${DB_FILE}`);
+  server.listen(PORT, HOST, () => {
+    const info = getStorageInfo();
+    console.log(`Vitera Work PWA v2.1 running at http://${HOST}:${PORT}`);
+    console.log(`Storage: ${info.label} (persistent=${info.persistent})`);
+  });
+}
+
+start().catch(err => {
+  console.error('Fatal startup error:', err);
+  process.exit(1);
 });

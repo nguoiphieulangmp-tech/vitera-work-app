@@ -91,6 +91,7 @@
   <div id="modalRoot" class="hidden fixed inset-0 z-50 flex items-end sm:items-center justify-center modal-backdrop p-0 sm:p-4" role="dialog" aria-modal="true"></div>
   <div id="lightboxRoot" class="hidden fixed inset-0 z-[60] flex items-center justify-center bg-black/85 p-4"></div>
   <div id="toastRoot" class="fixed bottom-20 md:bottom-5 right-3 sm:right-5 z-[65] flex flex-col gap-2 max-w-xs w-[calc(100%-24px)] pointer-events-none"></div>
+  <input id="restoreJsonInput" type="file" accept="application/json,.json" class="hidden" />
 
   <script>
     (function () {
@@ -98,6 +99,7 @@
 
       const TOKEN_KEY = 'vitera_pwa_token_v2';
       const THEME_KEY = 'vitera_pwa_theme_v2';
+      const CACHE_KEY = 'vitera_pwa_state_cache_v3';
 
       const STATUSES = [
         { id: 'todo', label: 'Cần làm', shortLabel: 'Cần làm', colorVar: '--muted-foreground', nextStatus: 'in_progress', nextLabel: 'Bắt đầu' },
@@ -118,6 +120,8 @@
       const state = {
         token: localStorage.getItem(TOKEN_KEY) || '',
         theme: localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light',
+        revision: 0,
+        storage: { mode: 'file', label: 'Đang kiểm tra...', persistent: true, isEphemeralWarning: false },
         currentUser: null,
         users: [],
         departments: [],
@@ -127,7 +131,9 @@
         zaloConfig: {},
         zaloLogs: [],
         onlineUserIds: [],
+        onlineDevices: 1,
         sseConnected: false,
+        lastSyncAt: 0,
         view: 'overview',
         mobileKanbanStatus: 'todo',
         zaloPreviewMode: 'tomorrow',
@@ -143,12 +149,19 @@
         sortDir: 'asc',
         mobileFiltersOpen: false,
         draggedTaskId: null,
+        openTaskId: null,
         loginError: '',
         loginLoading: false
       };
 
       let eventSource = null;
+      let sseReconnectTimer = null;
+      let sseBackoffMs = 2000;
+      let pollTimer = null;
       let deferredInstallPrompt = null;
+
+      // Auto-save controller for open task modal
+      let pendingTaskSave = null; // { taskId, timer, patchFn }
 
       // PWA Registration
       if ('serviceWorker' in navigator) {
@@ -162,7 +175,6 @@
         render();
       });
 
-      // Theme
       function applyTheme(t) {
         state.theme = t === 'dark' ? 'dark' : 'light';
         document.documentElement.setAttribute('data-theme', state.theme);
@@ -173,11 +185,8 @@
       // Helpers
       function escapeHtml(str) {
         return String(str == null ? '' : str)
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;')
-          .replace(/'/g, '&#39;');
+          .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
       }
 
       function todayStr() {
@@ -213,10 +222,7 @@
           .toLowerCase().replace(/[^a-z0-9\s]/g, '').trim();
         if (!clean) return '';
         const parts = clean.split(/\s+/);
-        if (parts.length === 1) return parts[0];
-        const last = parts[parts.length - 1];
-        const initials = parts.slice(0, -1).map(p => p[0]).join('');
-        return last + '.' + initials;
+        return parts.length === 1 ? parts[0] : (parts[parts.length - 1] + '.' + parts.slice(0, -1).map(p => p[0]).join(''));
       }
 
       function generatePassword() {
@@ -236,17 +242,9 @@
         return Boolean(user && user.roleType === 'super_admin');
       }
 
-      function getUser(id) {
-        return state.users.find(u => u.id === id) || null;
-      }
-
-      function getManagers() {
-        return state.users.filter(u => isManager(u));
-      }
-
-      function getEmployees() {
-        return state.users.filter(u => !isManager(u));
-      }
+      function getUser(id) { return state.users.find(u => u.id === id) || null; }
+      function getManagers() { return state.users.filter(u => isManager(u)); }
+      function getEmployees() { return state.users.filter(u => !isManager(u)); }
 
       function getInitials(name) {
         const p = String(name || 'VT').trim().split(/\s+/);
@@ -282,9 +280,7 @@
         return { total: list.length, done, pct };
       }
 
-      function getStatusObj(id) {
-        return STATUSES.find(s => s.id === id) || STATUSES[0];
-      }
+      function getStatusObj(id) { return STATUSES.find(s => s.id === id) || STATUSES[0]; }
 
       function showToast(msg, type) {
         const root = document.getElementById('toastRoot');
@@ -297,24 +293,19 @@
           el.style.opacity = '0';
           el.style.transition = 'opacity 0.2s ease';
           setTimeout(() => el.remove(), 220);
-        }, 3000);
+        }, 2800);
       }
 
       function copyText(text) {
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(text).then(() => showToast('Đã sao chép vào bộ nhớ tạm!')).catch(() => fallbackCopy(text));
-        } else {
-          fallbackCopy(text);
-        }
+        } else fallbackCopy(text);
       }
 
       function fallbackCopy(text) {
         const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
+        ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select();
         try { document.execCommand('copy'); showToast('Đã sao chép!'); } catch { showToast('Không thể tự sao chép', 'warning'); }
         ta.remove();
       }
@@ -345,7 +336,50 @@
       }
 
       // =========================================================
-      // API CLIENT + REAL-TIME SSE
+      // WARM LOCAL CACHE (INSTANT LAUNCH ON PHONE)
+      // =========================================================
+      function saveWarmCache() {
+        try {
+          if (!state.currentUser) return;
+          localStorage.setItem(CACHE_KEY, JSON.stringify({
+            revision: state.revision,
+            storage: state.storage,
+            currentUser: state.currentUser,
+            users: state.users,
+            departments: state.departments,
+            tasks: state.tasks,
+            activities: state.activities,
+            settings: state.settings,
+            zaloConfig: state.zaloConfig,
+            zaloLogs: state.zaloLogs
+          }));
+        } catch {}
+      }
+
+      function loadWarmCache() {
+        try {
+          const raw = localStorage.getItem(CACHE_KEY);
+          if (!raw) return false;
+          const cached = JSON.parse(raw);
+          if (cached && cached.currentUser && Array.isArray(cached.tasks)) {
+            state.revision = cached.revision || 0;
+            state.storage = cached.storage || state.storage;
+            state.currentUser = cached.currentUser;
+            state.users = cached.users || [];
+            state.departments = cached.departments || [];
+            state.tasks = cached.tasks || [];
+            state.activities = cached.activities || [];
+            state.settings = cached.settings || state.settings;
+            state.zaloConfig = cached.zaloConfig || {};
+            state.zaloLogs = cached.zaloLogs || [];
+            return true;
+          }
+        } catch {}
+        return false;
+      }
+
+      // =========================================================
+      // API CLIENT + 3-LAYER REAL-TIME SYNC (SSE + WAKE-UP + 4s HEARTBEAT)
       // =========================================================
       async function apiFetch(url, options) {
         const opts = Object.assign({ headers: {} }, options || {});
@@ -360,18 +394,18 @@
           handleSessionExpired();
           throw new Error(data.error || 'Phiên đăng nhập hết hạn');
         }
-        if (!res.ok) {
-          throw new Error(data.error || 'Lỗi kết nối máy chủ');
-        }
+        if (!res.ok) throw new Error(data.error || 'Lỗi kết nối máy chủ');
         return data;
       }
 
       function handleSessionExpired() {
-        stopSse();
+        stopRealtimeSync();
         state.token = '';
         state.currentUser = null;
+        state.revision = 0;
         localStorage.removeItem(TOKEN_KEY);
-        closeModal();
+        localStorage.removeItem(CACHE_KEY);
+        closeModal(true);
         render();
       }
 
@@ -380,34 +414,127 @@
         if (!state.token || typeof EventSource === 'undefined') return;
         try {
           eventSource = new EventSource('/api/events?token=' + encodeURIComponent(state.token));
-          eventSource.onopen = () => { state.sseConnected = true; updateSyncUi(); };
+          eventSource.onopen = () => {
+            state.sseConnected = true;
+            sseBackoffMs = 2000;
+            updateSyncUi();
+          };
           eventSource.onmessage = ev => {
             try {
               const msg = JSON.parse(ev.data);
-              if (msg.type === 'sync') loadWorkspaceState(true);
+              if (Array.isArray(msg.onlineUserIds)) state.onlineUserIds = msg.onlineUserIds;
+              if (typeof msg.onlineDevices === 'number') state.onlineDevices = msg.onlineDevices;
+              if (msg.type === 'connected') {
+                state.sseConnected = true;
+                updateSyncUi();
+                if (typeof msg.revision === 'number' && msg.revision !== state.revision) {
+                  loadWorkspaceState(true, false);
+                }
+              } else if (msg.type === 'presence') {
+                updateSyncUi();
+              } else if (msg.type === 'sync') {
+                if (typeof msg.revision === 'number' && msg.revision > state.revision) {
+                  const fromOther = msg.actorId && state.currentUser && msg.actorId !== state.currentUser.id;
+                  loadWorkspaceState(true, false).then(() => {
+                    if (fromOther && msg.actorName) {
+                      showToast('🔄 ' + msg.actorName + ' vừa đồng bộ dữ liệu' + (msg.taskId ? ' (' + msg.taskId + ')' : ''));
+                    }
+                  });
+                }
+              }
             } catch {}
           };
-          eventSource.onerror = () => { state.sseConnected = false; updateSyncUi(); };
+          eventSource.onerror = () => {
+            state.sseConnected = false;
+            updateSyncUi();
+            stopSse();
+            if (state.token && document.visibilityState === 'visible') {
+              clearTimeout(sseReconnectTimer);
+              sseReconnectTimer = setTimeout(() => startSse(), sseBackoffMs);
+              sseBackoffMs = Math.min(sseBackoffMs * 2, 12000);
+            }
+          };
         } catch {}
       }
 
       function stopSse() {
+        clearTimeout(sseReconnectTimer);
         if (eventSource) { eventSource.close(); eventSource = null; }
         state.sseConnected = false;
       }
+
+      function startRealtimeSync() {
+        startSse();
+        clearInterval(pollTimer);
+        // Layer 3: Lightweight conditional sync every 4s while visible
+        pollTimer = setInterval(() => {
+          if (state.token && document.visibilityState === 'visible') {
+            loadWorkspaceState(true, true);
+          }
+        }, 4000);
+      }
+
+      function stopRealtimeSync() {
+        stopSse();
+        clearInterval(pollTimer);
+      }
+
+      // Layer 2: Instant mobile wake-up / app-switch sync & flush unsaved edits
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+          flushPendingTaskSave(true);
+        } else if (document.visibilityState === 'visible' && state.token) {
+          loadWorkspaceState(true, true);
+          if (!state.sseConnected) startSse();
+        }
+      });
+      window.addEventListener('pagehide', () => flushPendingTaskSave(true));
+      window.addEventListener('beforeunload', () => flushPendingTaskSave(true));
+      window.addEventListener('focus', () => {
+        if (state.token) {
+          loadWorkspaceState(true, true);
+          if (!state.sseConnected) startSse();
+        }
+      });
+      window.addEventListener('online', () => {
+        if (state.token) {
+          showToast('Đã có mạng trở lại — đang đồng bộ...');
+          loadWorkspaceState(true, false);
+          startSse();
+        }
+      });
 
       function updateSyncUi() {
         const dot = document.getElementById('syncDot');
         const txt = document.getElementById('syncText');
         if (!dot || !txt) return;
         dot.style.background = state.sseConnected ? 'var(--success)' : 'var(--warning)';
-        const cnt = state.onlineUserIds.length;
-        txt.textContent = state.sseConnected ? (cnt > 1 ? 'Trực tuyến · ' + cnt + ' máy' : 'Trực tuyến') : 'Đang kết nối...';
+        const devs = Math.max(state.onlineDevices || 1, 1);
+        txt.textContent = state.sseConnected
+          ? (devs > 1 ? 'Đồng bộ · ' + devs + ' thiết bị' : 'Trực tuyến')
+          : 'Đang đồng bộ...';
       }
 
-      async function loadWorkspaceState(silent) {
+      let isFetchingState = false;
+      async function loadWorkspaceState(silent, useConditional) {
+        if (!state.token || isFetchingState) return;
+        isFetchingState = true;
         try {
-          const res = await apiFetch('/api/state');
+          const url = useConditional && state.revision > 0
+            ? '/api/state?since=' + encodeURIComponent(state.revision)
+            : '/api/state';
+          const res = await apiFetch(url);
+          if (res.storage) state.storage = res.storage;
+          if (Array.isArray(res.onlineUserIds)) state.onlineUserIds = res.onlineUserIds;
+          if (typeof res.onlineDevices === 'number') state.onlineDevices = res.onlineDevices;
+
+          if (res.unchanged) {
+            state.lastSyncAt = Date.now();
+            updateSyncUi();
+            return;
+          }
+
+          state.revision = res.revision || state.revision;
           state.currentUser = res.currentUser;
           state.users = res.users || [];
           state.departments = res.departments || [];
@@ -416,21 +543,90 @@
           state.settings = res.settings || state.settings;
           state.zaloConfig = res.zaloConfig || {};
           state.zaloLogs = res.zaloLogs || [];
-          state.onlineUserIds = res.onlineUserIds || [];
+          state.lastSyncAt = Date.now();
           if (!isManager() && state.view === 'zalo') state.view = 'overview';
-          render();
+          saveWarmCache();
+          renderPreserveFocus();
+
+          // Live-refresh open Task Detail Modal if user isn't actively typing in title/desc
+          if (state.openTaskId && !pendingTaskSave) {
+            const activeEl = document.activeElement;
+            const typingInModal = activeEl && (activeEl.id === 'dtTitle' || activeEl.id === 'dtDesc' || activeEl.id === 'newCmInput' || activeEl.id === 'newSubInput');
+            if (!typingInModal) {
+              if (state.tasks.some(t => t.id === state.openTaskId)) {
+                openTaskDetailModal(state.openTaskId, true);
+              } else {
+                closeModal(true);
+              }
+            }
+          }
+
           if (state.currentUser && state.currentUser.mustChangePassword && !document.getElementById('forceChangePwdForm')) {
             openChangePasswordModal(true);
           }
         } catch (err) {
           if (!silent) showToast(err.message, 'error');
+        } finally {
+          isFetchingState = false;
         }
       }
 
       async function logout() {
+        await flushPendingTaskSave(false);
         try { await apiFetch('/api/auth/logout', { method: 'POST' }); } catch {}
         handleSessionExpired();
         showToast('Đã đăng xuất an toàn');
+      }
+
+      // =========================================================
+      // AUTO-SAVE FLUSH FOR OPEN TASK MODAL (ZERO DATA LOSS!)
+      // =========================================================
+      function setModalSaveBadge(mode, text) {
+        const el = document.getElementById('modalSaveStatus');
+        if (!el) return;
+        el.className = 'px-2 py-0.5 rounded text-xs font-semibold ' +
+          (mode === 'saving' ? 'soft-badge-warning' : mode === 'error' ? 'soft-badge-error' : 'soft-badge-success');
+        el.textContent = text;
+      }
+
+      function flushPendingTaskSave(useKeepalive) {
+        if (!pendingTaskSave) return Promise.resolve();
+        const job = pendingTaskSave;
+        clearTimeout(job.timer);
+        pendingTaskSave = null;
+        const patch = job.buildPatch();
+        if (!patch) return Promise.resolve();
+
+        if (useKeepalive) {
+          try {
+            fetch('/api/tasks/' + encodeURIComponent(job.taskId), {
+              method: 'PUT',
+              keepalive: true,
+              headers: {
+                'Authorization': 'Bearer ' + state.token,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify(patch)
+            }).catch(() => {});
+          } catch {}
+          return Promise.resolve();
+        }
+
+        setModalSaveBadge('saving', '⏳ Đang lưu...');
+        return apiFetch('/api/tasks/' + encodeURIComponent(job.taskId), {
+          method: 'PUT',
+          body: patch
+        }).then(res => {
+          if (res.revision) state.revision = res.revision;
+          const idx = state.tasks.findIndex(t => t.id === job.taskId);
+          if (idx >= 0 && res.task) state.tasks[idx] = res.task;
+          saveWarmCache();
+          setModalSaveBadge('saved', '✓ Đã tự động lưu');
+          renderPreserveFocus();
+        }).catch(err => {
+          setModalSaveBadge('error', '⚠️ Lỗi lưu');
+          showToast(err.message, 'error');
+        });
       }
 
       // =========================================================
@@ -566,7 +762,6 @@
                     '<div class="font-bold text-[var(--foreground)]">👥 Nhân viên mẫu (mật khẩu: <code class="font-mono">123456</code>):</div>' +
                     '<div class="mt-1">quan.nm · ha.tt · nam.lh · linh.pn · dat.vt · dung.dm</div>' +
                   '</div>' +
-                  '<p class="text-xs">Khuyến nghị: Sau khi đăng nhập <strong>admin1</strong>, hãy vào mục <strong>Nhân sự &amp; Tài khoản</strong> để đổi mật khẩu và tạo tài khoản riêng cho nhân viên công ty.</p>' +
                 '</div>' +
               '</details>' +
             '</div>' +
@@ -612,6 +807,8 @@
         else if (state.view === 'zalo' && mgr) mainBody = renderZaloView();
         else mainBody = renderTeamView();
 
+        const devs = Math.max(state.onlineDevices || 1, 1);
+
         return (
           '<header class="sticky top-0 z-30 bg-[var(--card)] border-b border-[var(--card-border)]">' +
             '<div class="max-w-7xl mx-auto px-3 sm:px-6">' +
@@ -623,12 +820,12 @@
                   '<div class="min-w-0">' +
                     '<div class="flex items-center gap-1.5">' +
                       '<span class="text-sm sm:text-base font-bold truncate">Vitera Work</span>' +
-                      '<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold soft-badge-success shrink-0">' +
+                      '<button type="button" id="btnForceSync" title="Bấm để đồng bộ ngay" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold soft-badge-success shrink-0 cursor-pointer">' +
                         '<span id="syncDot" class="w-1.5 h-1.5 rounded-full" style="background:' + (state.sseConnected ? 'var(--success)' : 'var(--warning)') + ';"></span>' +
-                        '<span id="syncText">' + (state.sseConnected ? (state.onlineUserIds.length > 1 ? 'Trực tuyến · ' + state.onlineUserIds.length + ' máy' : 'Trực tuyến') : 'Đang kết nối...') + '</span>' +
-                      '</span>' +
+                        '<span id="syncText">' + (state.sseConnected ? (devs > 1 ? 'Đồng bộ · ' + devs + ' thiết bị' : 'Trực tuyến') : 'Đang đồng bộ...') + '</span>' +
+                      '</button>' +
                     '</div>' +
-                    '<p class="text-xs text-[var(--muted-foreground)] truncate hidden sm:block">Công ty TNHH Vitera · ' + escapeHtml(roleLabel) + '</p>' +
+                    '<p class="text-xs text-[var(--muted-foreground)] truncate hidden sm:block">Công ty TNHH Vitera · ' + escapeHtml(roleLabel) + ' · ' + escapeHtml(state.storage.label) + '</p>' +
                   '</div>' +
                 '</div>' +
 
@@ -661,11 +858,14 @@
             '</div>' +
           '</header>' +
 
+          (mgr && state.storage && state.storage.isEphemeralWarning
+            ? '<div class="bg-[var(--card)] border-b border-[var(--card-border)]"><div class="max-w-7xl mx-auto px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs soft-badge-warning"><span>⚠️ <strong>Cảnh báo lưu trữ Render Free:</strong> Chưa gắn Cloud Database (<code>DATABASE_URL</code>) nên dữ liệu sẽ đặt lại khi Render ngủ sau 15 phút.</span><button type="button" id="btnSetupCloudDb" class="px-3 py-1 rounded-lg font-bold cursor-pointer shrink-0" style="background: var(--warning); color: #fff;">Gắn DB miễn phí vĩnh viễn (1 phút)</button></div></div>'
+            : '') +
+
           (showFilterBar ? renderFilterBar() : '') +
 
           '<main id="mainContent" class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-5 main-bottom-pad">' + mainBody + '</main>' +
 
-          // Mobile Bottom Navigation Bar
           '<nav class="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-[var(--card)] border-t border-[var(--card-border)] safe-bottom">' +
             '<div class="grid grid-cols-5 items-center h-16 px-1">' +
               renderMobileTab('overview', 'Tổng quan', '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>') +
@@ -966,11 +1166,9 @@
           '</tr>';
         }).join('');
 
-        const mobileCards = filtered.map(t => renderKanbanCard(t, true)).join('');
-
         return (
           '<div>' +
-            '<div class="sm:hidden space-y-2.5">' + mobileCards + '</div>' +
+            '<div class="sm:hidden space-y-2.5">' + filtered.map(t => renderKanbanCard(t, true)).join('') + '</div>' +
             '<div class="hidden sm:block bg-[var(--card)] border border-[var(--card-border)] rounded-2xl overflow-x-auto">' +
               '<table class="w-full text-left border-collapse">' +
                 '<thead><tr class="text-xs font-bold text-[var(--muted-foreground)] bg-[var(--background)]">' +
@@ -984,7 +1182,7 @@
       }
 
       // =========================================================
-      // 4. ZALO 07:30 VIEW (MANAGERS ONLY)
+      // 4. ZALO 07:30 VIEW
       // =========================================================
       function renderZaloView() {
         const cfg = state.zaloConfig || {};
@@ -993,7 +1191,7 @@
         return (
           '<div class="space-y-4">' +
             '<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">' +
-              '<div><h2 class="text-base sm:text-lg font-bold">Bản tin nhắc việc Group Zalo 07:30</h2><p class="text-xs text-[var(--muted-foreground)]">Tổng hợp tự động việc quá hạn, chờ duyệt và giao việc mới cho sáng mai</p></div>' +
+              '<div><h2 class="text-base sm:text-lg font-bold">Bản tin nhắc việc Group Zalo 07:30</h2><p class="text-xs text-[var(--muted-foreground)]">Tổng hợp tự động việc quá hạn, chờ duyệt và giao việc mới</p></div>' +
               '<div class="flex items-center gap-1.5">' +
                 '<button type="button" data-zalo-mode="tomorrow" class="h-9 px-3 rounded-xl text-xs font-semibold cursor-pointer" style="' + (state.zaloPreviewMode === 'tomorrow' ? 'background:var(--primary);color:var(--primary-foreground);' : 'background:var(--card);border:1px solid var(--border);') + '">Sáng mai</button>' +
                 '<button type="button" data-zalo-mode="today" class="h-9 px-3 rounded-xl text-xs font-semibold cursor-pointer" style="' + (state.zaloPreviewMode === 'today' ? 'background:var(--primary);color:var(--primary-foreground);' : 'background:var(--card);border:1px solid var(--border);') + '">Hôm nay</button>' +
@@ -1019,7 +1217,7 @@
       }
 
       // =========================================================
-      // 5. TEAM & ACCOUNT MANAGEMENT VIEW (03 MANAGERS + EMPLOYEES)
+      // 5. TEAM & ACCOUNT MANAGEMENT VIEW
       // =========================================================
       function renderTeamView() {
         const mgr = isManager();
@@ -1135,7 +1333,7 @@
       }
 
       // =========================================================
-      // MODALS (INSTALL, ACCOUNT, CREATE USER, EDIT USER, TASKS)
+      // MODALS
       // =========================================================
       function openModal(html) {
         const root = document.getElementById('modalRoot');
@@ -1143,10 +1341,37 @@
         root.classList.remove('hidden');
       }
 
-      function closeModal() {
+      async function closeModal(skipFlush) {
+        if (!skipFlush) await flushPendingTaskSave(false);
+        state.openTaskId = null;
         const root = document.getElementById('modalRoot');
         root.classList.add('hidden');
         root.innerHTML = '';
+      }
+
+      function openCloudDbGuideModal() {
+        openModal(
+          '<div class="sheet-enter bg-[var(--card)] border border-[var(--border)] w-full sm:max-w-lg sm:rounded-2xl rounded-t-2xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">' +
+            '<div class="px-5 py-3.5 border-b border-[var(--card-border)] flex items-center justify-between">' +
+              '<h3 class="text-sm font-bold">🗄️ Gắn Cloud Database vĩnh viễn miễn phí (Neon PostgreSQL)</h3>' +
+              '<button type="button" data-close-modal class="w-9 h-9 rounded-xl surface-hover cursor-pointer">✕</button>' +
+            '</div>' +
+            '<div class="p-5 overflow-y-auto thin-scroll space-y-3.5 text-xs leading-relaxed">' +
+              '<div class="p-3 rounded-xl soft-badge-warning"><strong>Vì sao dữ liệu bị mất trên Render Free?</strong> Gói miễn phí của Render tự tắt máy chủ sau 15 phút không dùng và xóa ổ đĩa tạm. Chỉ cần gắn 1 biến <code>DATABASE_URL</code> miễn phí từ Neon.tech là dữ liệu lưu vĩnh viễn 100%, không bao giờ mất kể cả khi Render khởi động lại.</div>' +
+              '<div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--card-border)] space-y-1.5">' +
+                '<div class="font-bold">Bước 1: Tạo database PostgreSQL miễn phí vĩnh viễn tại Neon.tech</div>' +
+                '<p class="text-[var(--muted-foreground)]">Vào <strong>https://neon.tech</strong> → Đăng nhập bằng GitHub → Tạo dự án <code>vitera-work</code> → Copy chuỗi <strong>Connection string</strong> (bắt đầu bằng <code>postgresql://...</code>).</p>' +
+              '</div>' +
+              '<div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--card-border)] space-y-1.5">' +
+                '<div class="font-bold">Bước 2: Dán vào Render Dashboard</div>' +
+                '<p class="text-[var(--muted-foreground)]">Mở dịch vụ trên Render → tab <strong>Environment</strong> → <strong>Add Environment Variable</strong>:<br>• Key: <code>DATABASE_URL</code><br>• Value: dán chuỗi <code>postgresql://...</code> vừa copy<br>→ Bấm <strong>Save, rebuild, and deploy</strong>.</p>' +
+              '</div>' +
+              '<div class="p-3.5 rounded-xl soft-badge-success">' +
+                '<strong>Hoàn tất!</strong> Khi Render chạy lại, dòng trạng thái dưới logo Vitera Work sẽ hiện <strong>Cloud DB PostgreSQL (Vĩnh viễn)</strong> và mọi dữ liệu sẽ lưu bền vững 100% giữa tất cả điện thoại và máy tính.' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
       }
 
       function openInstallModal() {
@@ -1162,12 +1387,12 @@
                 ? '<button type="button" id="btnTriggerNativeInstall" class="w-full h-12 rounded-xl text-sm font-bold cursor-pointer" style="background: var(--primary); color: var(--primary-foreground);">⬇️ Cài đặt Vitera Work ngay (1 chạm)</button>'
                 : '') +
               '<div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--card-border)] space-y-1.5">' +
-                '<div class="font-bold text-[var(--foreground)]">🤖 Điện thoại Android (Chrome / Samsung)</div>' +
-                '<p class="text-[var(--muted-foreground)] leading-relaxed">1. Mở địa chỉ <strong>' + escapeHtml(appUrl) + '</strong> bằng Google Chrome.<br>2. Bấm dấu <strong>⋮ (3 chấm)</strong> góc trên bên phải → Chọn <strong>"Cài đặt ứng dụng"</strong> hoặc <strong>"Thêm vào màn hình chính"</strong>.<br>3. Biểu tượng <strong>Vitera Work</strong> sẽ xuất hiện ngay trên màn hình điện thoại như ứng dụng gốc!</p>' +
+                '<div class="font-bold">🤖 Điện thoại Android (Chrome / Samsung)</div>' +
+                '<p class="text-[var(--muted-foreground)] leading-relaxed">1. Mở địa chỉ <strong>' + escapeHtml(appUrl) + '</strong> bằng Google Chrome.<br>2. Bấm dấu <strong>⋮ (3 chấm)</strong> góc trên bên phải → Chọn <strong>"Cài đặt ứng dụng"</strong> hoặc <strong>"Thêm vào màn hình chính"</strong>.</p>' +
               '</div>' +
               '<div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--card-border)] space-y-1.5">' +
-                '<div class="font-bold text-[var(--foreground)]">🍎 Điện thoại iPhone (Safari)</div>' +
-                '<p class="text-[var(--muted-foreground)] leading-relaxed">1. Mở địa chỉ <strong>' + escapeHtml(appUrl) + '</strong> bằng trình duyệt <strong>Safari</strong>.<br>2. Nhấn nút <strong>Chia sẻ (ô vuông có mũi tên lên ⬆️)</strong> ở cạnh dưới.<br>3. Cuộn xuống chọn <strong>"Thêm vào MH chính" (Add to Home Screen)</strong> → Nhấn <strong>Thêm</strong>.</p>' +
+                '<div class="font-bold">🍎 Điện thoại iPhone (Safari)</div>' +
+                '<p class="text-[var(--muted-foreground)] leading-relaxed">1. Mở địa chỉ <strong>' + escapeHtml(appUrl) + '</strong> bằng Safari.<br>2. Nhấn nút <strong>Chia sẻ (⬆️)</strong> ở cạnh dưới → <strong>"Thêm vào MH chính"</strong> → <strong>Thêm</strong>.</p>' +
               '</div>' +
               '<div class="flex items-center justify-between gap-2 p-3 rounded-xl soft-badge-primary">' +
                 '<span class="truncate font-mono">' + escapeHtml(appUrl) + '</span>' +
@@ -1194,7 +1419,7 @@
         openModal(
           '<div class="sheet-enter bg-[var(--card)] border border-[var(--border)] w-full sm:max-w-sm sm:rounded-2xl rounded-t-2xl overflow-hidden shadow-2xl">' +
             '<div class="px-5 py-3.5 border-b border-[var(--card-border)] flex items-center justify-between">' +
-              '<h3 class="text-sm font-bold">Tài khoản của tôi</h3>' +
+              '<h3 class="text-sm font-bold">Tài khoản &amp; Dữ liệu</h3>' +
               '<button type="button" data-close-modal class="w-9 h-9 rounded-xl surface-hover cursor-pointer">✕</button>' +
             '</div>' +
             '<div class="p-5 space-y-4">' +
@@ -1206,10 +1431,16 @@
                   '<div class="text-xs font-mono text-[var(--primary)]">@' + escapeHtml(u.username) + '</div>' +
                 '</div>' +
               '</div>' +
+              '<div class="p-2.5 rounded-xl bg-[var(--background)] border border-[var(--card-border)] text-xs flex items-center justify-between gap-2">' +
+                '<span class="text-[var(--muted-foreground)]">Lưu trữ:</span>' +
+                '<span class="font-semibold ' + (state.storage.persistent ? 'text-[var(--success)]' : 'text-[var(--warning)]') + '">' + escapeHtml(state.storage.label) + '</span>' +
+              '</div>' +
               '<div class="space-y-2">' +
                 '<button type="button" id="btnSelfChangePwd" class="w-full h-10 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs font-semibold cursor-pointer surface-hover">🔑 Đổi mật khẩu đăng nhập</button>' +
                 '<button type="button" id="btnModalThemeSwitch" class="w-full h-10 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs font-semibold cursor-pointer surface-hover">' + (state.theme === 'dark' ? '☀️ Chuyển sang giao diện Sáng' : '🌙 Chuyển sang giao diện Tối') + '</button>' +
-                (isManager() ? '<button type="button" id="btnModalBackup" class="w-full h-10 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs font-semibold cursor-pointer surface-hover">💾 Sao lưu toàn bộ dữ liệu (JSON)</button>' : '') +
+                (isManager() ? '<button type="button" id="btnModalBackup" class="w-full h-10 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs font-semibold cursor-pointer surface-hover">💾 Sao lưu toàn bộ dữ liệu (.JSON)</button>' : '') +
+                (isSuperAdmin() ? '<button type="button" id="btnModalRestore" class="w-full h-10 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs font-semibold cursor-pointer surface-hover">📂 Khôi phục từ tệp sao lưu (.JSON)</button>' : '') +
+                (isManager() && !state.storage.persistent ? '<button type="button" id="btnModalCloudGuide" class="w-full h-10 rounded-xl text-xs font-bold soft-badge-warning cursor-pointer">🗄️ Gắn Cloud DB miễn phí vĩnh viễn</button>' : '') +
                 '<button type="button" id="btnDoLogout" class="w-full h-10 rounded-xl text-xs font-bold soft-badge-error cursor-pointer">🚪 Đăng xuất</button>' +
               '</div>' +
             '</div>' +
@@ -1219,7 +1450,7 @@
         document.getElementById('btnModalThemeSwitch').addEventListener('click', () => {
           applyTheme(state.theme === 'dark' ? 'light' : 'dark');
           openAccountModal();
-          render();
+          renderPreserveFocus();
         });
         const backupBtn = document.getElementById('btnModalBackup');
         if (backupBtn) {
@@ -1236,8 +1467,30 @@
             } catch (e) { showToast(e.message, 'error'); }
           });
         }
+        const restoreBtn = document.getElementById('btnModalRestore');
+        if (restoreBtn) {
+          restoreBtn.addEventListener('click', () => document.getElementById('restoreJsonInput').click());
+        }
+        const cloudBtn = document.getElementById('btnModalCloudGuide');
+        if (cloudBtn) cloudBtn.addEventListener('click', openCloudDbGuideModal);
         document.getElementById('btnDoLogout').addEventListener('click', logout);
       }
+
+      document.getElementById('restoreJsonInput').addEventListener('change', async e => {
+        const file = e.target.files && e.target.files[0];
+        e.target.value = '';
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const parsed = JSON.parse(text);
+          await apiFetch('/api/import/json', { method: 'POST', body: parsed });
+          closeModal(true);
+          await loadWorkspaceState(true, false);
+          showToast('Đã khôi phục dữ liệu thành công và đồng bộ lên mọi máy!');
+        } catch (err) {
+          showToast(err.message || 'Không thể đọc tệp sao lưu JSON', 'error');
+        }
+      });
 
       function openChangePasswordModal(forced) {
         openModal(
@@ -1259,16 +1512,20 @@
           e.preventDefault();
           const fd = new FormData(e.target);
           if (fd.get('newPassword') !== fd.get('confirmPassword')) {
-            showToast('Mật khẩu nhập lại không khớp', 'error');
-            return;
+            return showToast('Mật khẩu nhập lại không khớp', 'error');
           }
           try {
-            await apiFetch('/api/auth/change-password', {
+            const res = await apiFetch('/api/auth/change-password', {
               method: 'POST',
               body: { currentPassword: fd.get('currentPassword'), newPassword: fd.get('newPassword') }
             });
+            if (res.token) {
+              state.token = res.token;
+              localStorage.setItem(TOKEN_KEY, res.token);
+              startSse();
+            }
             state.currentUser.mustChangePassword = false;
-            closeModal();
+            closeModal(true);
             showToast('Đổi mật khẩu thành công!');
           } catch (err) {
             showToast(err.message, 'error');
@@ -1314,42 +1571,26 @@
 
         const nameEl = document.getElementById('ceName');
         const userEl = document.getElementById('ceUsername');
-        nameEl.addEventListener('input', () => {
-          if (!userEl.dataset.touched) userEl.value = suggestUsername(nameEl.value);
-        });
+        nameEl.addEventListener('input', () => { if (!userEl.dataset.touched) userEl.value = suggestUsername(nameEl.value); });
         userEl.addEventListener('input', () => { userEl.dataset.touched = '1'; });
-        document.getElementById('btnGenPwd').addEventListener('click', () => {
-          document.getElementById('cePassword').value = generatePassword();
-        });
+        document.getElementById('btnGenPwd').addEventListener('click', () => { document.getElementById('cePassword').value = generatePassword(); });
 
         document.getElementById('createEmpForm').addEventListener('submit', async e => {
           e.preventDefault();
           const fd = new FormData(e.target);
           const payload = {
-            name: fd.get('name'),
-            title: fd.get('title'),
-            dept: fd.get('dept'),
-            username: fd.get('username'),
-            password: fd.get('password'),
-            email: fd.get('email'),
-            phone: fd.get('phone'),
+            name: fd.get('name'), title: fd.get('title'), dept: fd.get('dept'),
+            username: fd.get('username'), password: fd.get('password'),
+            email: fd.get('email'), phone: fd.get('phone'),
             mustChangePassword: fd.get('mustChangePassword') === 'on'
           };
           try {
             const res = await apiFetch('/api/users', { method: 'POST', body: payload });
-            const credsMsg = '🔐 TÀI KHOẢN VITERA WORK — CÔNG TY TNHH VITERA\n' +
-              '• Nhân sự: ' + res.user.name + '\n' +
-              '• Link tải / mở App: ' + window.location.origin + '\n' +
-              '• Tên đăng nhập: ' + res.user.username + '\n' +
-              '• Mật khẩu: ' + payload.password + '\n' +
-              '👉 Mở link trên điện thoại và chọn Thêm vào màn hình chính để cài App.';
-            copyText(credsMsg);
-            closeModal();
-            await loadWorkspaceState(true);
-            showToast('Đã tạo tài khoản ' + res.user.username + ' & sao chép tin nhắn gửi Zalo!');
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
+            copyText('🔐 TÀI KHOẢN VITERA WORK — CÔNG TY TNHH VITERA\n• Nhân sự: ' + res.user.name + '\n• Link mở/cài App: ' + window.location.origin + '\n• Tên đăng nhập: ' + res.user.username + '\n• Mật khẩu: ' + payload.password);
+            closeModal(true);
+            await loadWorkspaceState(true, false);
+            showToast('Đã tạo tài khoản ' + res.user.username + ' & copy gửi Zalo!');
+          } catch (err) { showToast(err.message, 'error'); }
         });
       }
 
@@ -1392,23 +1633,16 @@
           '</div>'
         );
 
-        document.getElementById('btnResetGenPwd').addEventListener('click', () => {
-          document.getElementById('euNewPwd').value = generatePassword();
-        });
+        document.getElementById('btnResetGenPwd').addEventListener('click', () => { document.getElementById('euNewPwd').value = generatePassword(); });
 
         const delBtn = document.getElementById('btnDelEmp');
         if (delBtn) {
           delBtn.addEventListener('click', async () => {
-            if (delBtn.dataset.confirm === '0') {
-              delBtn.dataset.confirm = '1';
-              delBtn.textContent = 'Xác nhận xóa?';
-              delBtn.classList.add('soft-badge-error');
-              return;
-            }
+            if (delBtn.dataset.confirm === '0') { delBtn.dataset.confirm = '1'; delBtn.textContent = 'Xác nhận xóa?'; delBtn.classList.add('soft-badge-error'); return; }
             try {
               await apiFetch('/api/users/' + encodeURIComponent(u.id), { method: 'DELETE' });
-              closeModal();
-              await loadWorkspaceState(true);
+              closeModal(true);
+              await loadWorkspaceState(true, false);
               showToast('Đã xóa tài khoản ' + u.name, 'warning');
             } catch (err) { showToast(err.message, 'error'); }
           });
@@ -1419,23 +1653,23 @@
           const fd = new FormData(e.target);
           const newPassword = String(fd.get('newPassword') || '').trim();
           const payload = {
-            name: fd.get('name'),
-            title: fd.get('title'),
-            dept: fd.get('dept'),
-            username: fd.get('username'),
-            mustChangePassword: fd.get('mustChangePassword') === 'on'
+            name: fd.get('name'), title: fd.get('title'), dept: fd.get('dept'),
+            username: fd.get('username'), mustChangePassword: fd.get('mustChangePassword') === 'on'
           };
           if (newPassword) payload.newPassword = newPassword;
           try {
             const res = await apiFetch('/api/users/' + encodeURIComponent(u.id), { method: 'PUT', body: payload });
+            if (res.token) {
+              state.token = res.token;
+              localStorage.setItem(TOKEN_KEY, res.token);
+              startSse();
+            }
             if (newPassword) {
               copyText('🔐 CẬP NHẬT MẬT KHẨU VITERA WORK\n• Nhân sự: ' + res.user.name + '\n• Link App: ' + window.location.origin + '\n• Tên đăng nhập: ' + res.user.username + '\n• Mật khẩu mới: ' + newPassword);
               showToast('Đã đặt lại mật khẩu & copy thông tin gửi Zalo!');
-            } else {
-              showToast('Đã cập nhật tài khoản ' + res.user.name);
-            }
-            closeModal();
-            await loadWorkspaceState(true);
+            } else showToast('Đã cập nhật tài khoản ' + res.user.name);
+            closeModal(true);
+            await loadWorkspaceState(true, false);
           } catch (err) { showToast(err.message, 'error'); }
         });
       }
@@ -1460,7 +1694,7 @@
                 '<div class="text-xs font-bold">Phân quyền công việc</div>' +
                 '<label class="flex items-start gap-2.5 text-xs cursor-pointer"><input type="checkbox" name="requireManagerApproval" ' + (s.requireManagerApproval ? 'checked' : '') + ' class="w-4 h-4 mt-0.5 accent-[var(--primary)]" /><span><strong>Bắt buộc 03 Quản lý duyệt</strong> mới được chuyển việc sang Hoàn thành</span></label>' +
                 '<label class="flex items-start gap-2.5 text-xs cursor-pointer"><input type="checkbox" name="allowEmployeeCreateTask" ' + (s.allowEmployeeCreateTask ? 'checked' : '') + ' class="w-4 h-4 mt-0.5 accent-[var(--primary)]" /><span>Cho phép nhân viên tự tạo đầu việc cho bản thân</span></label>' +
-                '<label class="flex items-start gap-2.5 text-xs cursor-pointer"><input type="checkbox" name="employeeSeeCompanyTasks" ' + (s.employeeSeeCompanyTasks ? 'checked' : '') + ' class="w-4 h-4 mt-0.5 accent-[var(--primary)]" /><span>Cho phép nhân viên xem danh sách công việc toàn công ty (chế độ chỉ xem)</span></label>' +
+                '<label class="flex items-start gap-2.5 text-xs cursor-pointer"><input type="checkbox" name="employeeSeeCompanyTasks" ' + (s.employeeSeeCompanyTasks ? 'checked' : '') + ' class="w-4 h-4 mt-0.5 accent-[var(--primary)]" /><span>Cho phép nhân viên xem danh sách công việc toàn công ty</span></label>' +
                 '<button type="submit" class="w-full h-10 rounded-xl text-xs font-bold cursor-pointer" style="background: var(--primary); color: var(--primary-foreground);">Lưu cài đặt phân quyền</button>' +
               '</form>' +
               '<div class="pt-4 border-t border-[var(--card-border)] space-y-2.5">' +
@@ -1484,7 +1718,7 @@
                 employeeSeeCompanyTasks: fd.get('employeeSeeCompanyTasks') === 'on'
               }
             });
-            await loadWorkspaceState(true);
+            await loadWorkspaceState(true, false);
             showToast('Đã lưu cài đặt phân quyền');
           } catch (err) { showToast(err.message, 'error'); }
         });
@@ -1494,7 +1728,7 @@
             if (state.departments.length <= 1) return showToast('Cần giữ lại ít nhất 1 phòng ban', 'warning');
             const next = state.departments.filter(d => d !== btn.dataset.delDept);
             await apiFetch('/api/departments', { method: 'PUT', body: { departments: next } });
-            await loadWorkspaceState(true);
+            await loadWorkspaceState(true, false);
             openSettingsModal();
           });
         });
@@ -1504,7 +1738,7 @@
           const name = document.getElementById('newDeptInput').value.trim();
           if (!name || state.departments.includes(name)) return;
           await apiFetch('/api/departments', { method: 'PUT', body: { departments: state.departments.concat([name]) } });
-          await loadWorkspaceState(true);
+          await loadWorkspaceState(true, false);
           openSettingsModal();
         });
       }
@@ -1554,33 +1788,34 @@
             const res = await apiFetch('/api/tasks', {
               method: 'POST',
               body: {
-                title: fd.get('title'),
-                description: fd.get('description'),
+                title: fd.get('title'), description: fd.get('description'),
                 assigneeId: fd.get('assigneeId') || state.currentUser.id,
-                dept: fd.get('dept'),
-                priority: fd.get('priority'),
-                repeat: fd.get('repeat'),
-                status: p.status || 'todo',
-                dueDate: fd.get('dueDate'),
-                includeInMorningBrief: fd.get('includeInMorningBrief') === 'on',
-                subtasks
+                dept: fd.get('dept'), priority: fd.get('priority'), repeat: fd.get('repeat'),
+                status: p.status || 'todo', dueDate: fd.get('dueDate'),
+                includeInMorningBrief: fd.get('includeInMorningBrief') === 'on', subtasks
               }
             });
-            closeModal();
-            await loadWorkspaceState(true);
-            showToast('Đã tạo công việc ' + res.task.id);
+            closeModal(true);
+            await loadWorkspaceState(true, false);
+            showToast('Đã tạo công việc ' + res.task.id + ' (đã đồng bộ mọi máy)');
           } catch (err) { showToast(err.message, 'error'); }
         });
       }
 
-      function openTaskDetailModal(taskId) {
+      // --- TASK DETAIL MODAL WITH FULL AUTO-SAVE (ZERO DATA LOSS ON EXIT) ---
+      function openTaskDetailModal(taskId, isLiveRefresh) {
         const task = state.tasks.find(t => t.id === taskId);
         if (!task) return;
+        state.openTaskId = taskId;
         const mgr = isManager();
         const due = getDueStatus(task);
         const sub = getSubtaskStats(task);
 
+        const prevCmDraft = isLiveRefresh && document.getElementById('newCmInput') ? document.getElementById('newCmInput').value : '';
+        const prevSubDraft = isLiveRefresh && document.getElementById('newSubInput') ? document.getElementById('newSubInput').value : '';
+
         const empOpts = state.users.map(u => '<option value="' + escapeHtml(u.id) + '"' + (u.id === task.assigneeId ? ' selected' : '') + '>' + escapeHtml(u.name) + '</option>').join('');
+        const deptOpts = state.departments.map(d => '<option value="' + escapeHtml(d) + '"' + (d === task.dept ? ' selected' : '') + '>' + escapeHtml(d) + '</option>').join('');
         const statusOpts = STATUSES.map(s => {
           const disabled = !mgr && s.id === 'done' && state.settings.requireManagerApproval;
           return '<option value="' + s.id + '"' + (s.id === task.status ? ' selected' : '') + (disabled ? ' disabled' : '') + '>' + s.label + (disabled ? ' (Cần QL duyệt)' : '') + '</option>';
@@ -1610,9 +1845,13 @@
             }).join('');
 
         openModal(
-          '<div class="sheet-enter bg-[var(--card)] border border-[var(--border)] w-full sm:max-w-2xl sm:rounded-2xl rounded-t-2xl max-h-[94vh] flex flex-col overflow-hidden shadow-2xl">' +
+          '<div class="' + (isLiveRefresh ? '' : 'sheet-enter ') + 'bg-[var(--card)] border border-[var(--border)] w-full sm:max-w-2xl sm:rounded-2xl rounded-t-2xl max-h-[94vh] flex flex-col overflow-hidden shadow-2xl">' +
             '<div class="px-5 py-3.5 border-b border-[var(--card-border)] flex items-center justify-between gap-2">' +
-              '<div class="flex items-center gap-2"><span class="px-2 py-0.5 rounded font-mono text-xs font-bold soft-badge-primary">' + escapeHtml(task.id) + '</span><span class="px-2 py-0.5 rounded text-xs font-semibold ' + due.badgeClass + '">' + due.label + '</span></div>' +
+              '<div class="flex flex-wrap items-center gap-1.5">' +
+                '<span class="px-2 py-0.5 rounded font-mono text-xs font-bold soft-badge-primary">' + escapeHtml(task.id) + '</span>' +
+                '<span class="px-2 py-0.5 rounded text-xs font-semibold ' + due.badgeClass + '">' + due.label + '</span>' +
+                '<span id="modalSaveStatus" class="px-2 py-0.5 rounded text-xs font-semibold soft-badge-success">✓ Tự động lưu</span>' +
+              '</div>' +
               '<div class="flex items-center gap-1.5">' +
                 (mgr ? '<button type="button" id="btnDelTask" data-confirm="0" class="h-8 px-2.5 rounded-lg text-xs font-semibold text-[var(--error)] surface-hover cursor-pointer">Xóa</button>' : '') +
                 '<button type="button" data-close-modal class="w-9 h-9 rounded-xl surface-hover cursor-pointer">✕</button>' +
@@ -1623,21 +1862,21 @@
                 ? '<div class="p-3 rounded-xl soft-badge-warning flex flex-wrap items-center justify-between gap-2 text-xs"><strong>⏳ Công việc này đang chờ Ban Quản lý phê duyệt</strong><div class="flex gap-2"><button type="button" id="btnDetailApprove" class="h-8 px-3 rounded-lg font-bold cursor-pointer" style="background: var(--success); color: var(--primary-foreground);">✓ Duyệt hoàn thành</button><button type="button" id="btnDetailReject" class="h-8 px-3 rounded-lg font-bold soft-badge-error cursor-pointer">Trả lại sửa</button></div></div>'
                 : '') +
               '<div class="space-y-2">' +
-                '<input id="dtTitle" ' + (mgr ? '' : 'readonly') + ' value="' + escapeHtml(task.title) + '" class="w-full px-3 py-2 rounded-xl text-sm font-bold bg-[var(--background)] border border-[var(--border)]" />' +
-                '<textarea id="dtDesc" rows="3" class="w-full p-3 rounded-xl text-xs bg-[var(--background)] border border-[var(--border)]">' + escapeHtml(task.description || '') + '</textarea>' +
+                '<input id="dtTitle" ' + (mgr ? '' : 'readonly') + ' value="' + escapeHtml(task.title) + '" class="w-full px-3 py-2 rounded-xl text-sm font-bold bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--primary)]" />' +
+                '<textarea id="dtDesc" rows="3" placeholder="Ghi chú, tiến độ hoặc hướng dẫn công việc (tự động lưu ngay khi gõ)..." class="w-full p-3 rounded-xl text-xs bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:ring-2 focus:ring-[var(--primary)]">' + escapeHtml(task.description || '') + '</textarea>' +
               '</div>' +
               '<div class="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">' +
                 '<div><label class="block text-[var(--muted-foreground)] mb-1">Trạng thái</label><select id="dtStatus" class="w-full h-10 px-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)]">' + statusOpts + '</select></div>' +
                 '<div><label class="block text-[var(--muted-foreground)] mb-1">Ưu tiên</label><select id="dtPriority" ' + (mgr ? '' : 'disabled') + ' class="w-full h-10 px-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)]"><option value="urgent"' + (task.priority === 'urgent' ? ' selected' : '') + '>Khẩn cấp</option><option value="high"' + (task.priority === 'high' ? ' selected' : '') + '>Cao</option><option value="medium"' + (task.priority === 'medium' ? ' selected' : '') + '>Trung bình</option><option value="low"' + (task.priority === 'low' ? ' selected' : '') + '>Thấp</option></select></div>' +
                 '<div><label class="block text-[var(--muted-foreground)] mb-1">Hạn hoàn thành</label><input id="dtDue" type="date" ' + (mgr ? '' : 'disabled') + ' value="' + escapeHtml(task.dueDate || '') + '" class="w-full h-10 px-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)]" /></div>' +
-                '<div class="col-span-2 sm:col-span-2"><label class="block text-[var(--muted-foreground)] mb-1">Phụ trách</label><select id="dtAssignee" ' + (mgr ? '' : 'disabled') + ' class="w-full h-10 px-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)]">' + empOpts + '</select></div>' +
-                '<div class="flex items-end"><button type="button" id="btnSaveTaskDetail" class="w-full h-10 rounded-xl text-xs font-bold cursor-pointer" style="background: var(--primary); color: var(--primary-foreground);">Lưu cập nhật</button></div>' +
+                '<div><label class="block text-[var(--muted-foreground)] mb-1">Phụ trách</label><select id="dtAssignee" ' + (mgr ? '' : 'disabled') + ' class="w-full h-10 px-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)]">' + empOpts + '</select></div>' +
+                '<div class="col-span-2 sm:col-span-2"><label class="block text-[var(--muted-foreground)] mb-1">Phòng ban</label><select id="dtDept" ' + (mgr ? '' : 'disabled') + ' class="w-full h-10 px-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)]">' + deptOpts + '</select></div>' +
               '</div>' +
 
               '<div class="pt-3 border-t border-[var(--card-border)] space-y-2">' +
                 '<div class="flex justify-between text-xs font-bold"><span>Checklist đầu việc con</span><span>' + sub.done + '/' + sub.total + ' (' + sub.pct + '%)</span></div>' +
                 '<div class="space-y-1.5">' + subsHtml + '</div>' +
-                '<form id="addSubForm" class="flex gap-2"><input id="newSubInput" placeholder="Thêm đầu việc con..." class="flex-1 h-9 px-3 rounded-xl text-xs bg-[var(--background)] border border-[var(--border)]" /><button type="submit" class="h-9 px-3 rounded-xl border border-[var(--border)] text-xs font-semibold cursor-pointer">Thêm</button></form>' +
+                '<form id="addSubForm" class="flex gap-2"><input id="newSubInput" value="' + escapeHtml(prevSubDraft) + '" placeholder="Thêm đầu việc con..." class="flex-1 h-9 px-3 rounded-xl text-xs bg-[var(--background)] border border-[var(--border)]" /><button type="submit" class="h-9 px-3 rounded-xl border border-[var(--border)] text-xs font-semibold cursor-pointer">Thêm</button></form>' +
               '</div>' +
 
               '<div class="pt-3 border-t border-[var(--card-border)] space-y-2">' +
@@ -1648,47 +1887,77 @@
               '<div class="pt-3 border-t border-[var(--card-border)] space-y-2">' +
                 '<div class="text-xs font-bold">Trao đổi nội bộ (' + (task.comments || []).length + ')</div>' +
                 '<div class="space-y-2">' + cmHtml + '</div>' +
-                '<form id="addCmForm" class="flex gap-2"><input id="newCmInput" placeholder="Nhập nội dung trao đổi..." class="flex-1 h-10 px-3 rounded-xl text-xs bg-[var(--background)] border border-[var(--border)]" /><button type="submit" class="h-10 px-4 rounded-xl text-xs font-bold cursor-pointer" style="background: var(--primary); color: var(--primary-foreground);">Gửi</button></form>' +
+                '<form id="addCmForm" class="flex gap-2"><input id="newCmInput" value="' + escapeHtml(prevCmDraft) + '" placeholder="Nhập nội dung trao đổi..." class="flex-1 h-10 px-3 rounded-xl text-xs bg-[var(--background)] border border-[var(--border)]" /><button type="submit" class="h-10 px-4 rounded-xl text-xs font-bold cursor-pointer" style="background: var(--primary); color: var(--primary-foreground);">Gửi</button></form>' +
               '</div>' +
             '</div>' +
           '</div>'
         );
 
-        const savePatch = async patch => {
-          try {
-            await apiFetch('/api/tasks/' + encodeURIComponent(task.id), { method: 'PUT', body: patch });
-            await loadWorkspaceState(true);
-            openTaskDetailModal(task.id);
-          } catch (err) { showToast(err.message, 'error'); }
+        const buildTextPatch = () => {
+          const descEl = document.getElementById('dtDesc');
+          const titleEl = document.getElementById('dtTitle');
+          if (!descEl) return null;
+          const p = { description: descEl.value, silent: true };
+          if (mgr && titleEl && titleEl.value.trim()) p.title = titleEl.value.trim();
+          return p;
         };
 
-        document.getElementById('btnSaveTaskDetail').addEventListener('click', async () => {
-          const patch = {
-            description: document.getElementById('dtDesc').value,
-            status: document.getElementById('dtStatus').value
+        const scheduleTextAutoSave = () => {
+          setModalSaveBadge('saving', '⏳ Đang lưu...');
+          if (pendingTaskSave) clearTimeout(pendingTaskSave.timer);
+          pendingTaskSave = {
+            taskId: task.id,
+            buildPatch: buildTextPatch,
+            timer: setTimeout(() => { flushPendingTaskSave(false); }, 600)
           };
-          if (mgr) {
-            patch.title = document.getElementById('dtTitle').value;
-            patch.priority = document.getElementById('dtPriority').value;
-            patch.dueDate = document.getElementById('dtDue').value;
-            patch.assigneeId = document.getElementById('dtAssignee').value;
+        };
+
+        const saveImmediate = async (patch, reopen) => {
+          await flushPendingTaskSave(false);
+          setModalSaveBadge('saving', '⏳ Đang lưu...');
+          try {
+            const res = await apiFetch('/api/tasks/' + encodeURIComponent(task.id), { method: 'PUT', body: patch });
+            if (res.revision) state.revision = res.revision;
+            await loadWorkspaceState(true, false);
+            if (reopen) openTaskDetailModal(task.id, true);
+            else setModalSaveBadge('saved', '✓ Đã tự động lưu');
+          } catch (err) {
+            setModalSaveBadge('error', '⚠️ Lỗi lưu');
+            showToast(err.message, 'error');
+            if (reopen) openTaskDetailModal(task.id, true);
           }
-          await savePatch(patch);
-          showToast('Đã lưu cập nhật cho ' + task.id);
-        });
+        };
+
+        // Text auto-save (debounce + blur)
+        document.getElementById('dtDesc').addEventListener('input', scheduleTextAutoSave);
+        document.getElementById('dtDesc').addEventListener('blur', () => flushPendingTaskSave(false));
+        if (mgr) {
+          document.getElementById('dtTitle').addEventListener('input', scheduleTextAutoSave);
+          document.getElementById('dtTitle').addEventListener('blur', () => flushPendingTaskSave(false));
+        }
+
+        // Instant auto-save on every dropdown/date change!
+        document.getElementById('dtStatus').addEventListener('change', e => saveImmediate({ status: e.target.value }, true));
+        if (mgr) {
+          document.getElementById('dtPriority').addEventListener('change', e => saveImmediate({ priority: e.target.value }, false));
+          document.getElementById('dtDue').addEventListener('change', e => saveImmediate({ dueDate: e.target.value }, true));
+          document.getElementById('dtAssignee').addEventListener('change', e => saveImmediate({ assigneeId: e.target.value }, false));
+          document.getElementById('dtDept').addEventListener('change', e => saveImmediate({ dept: e.target.value }, false));
+        }
 
         const appBtn = document.getElementById('btnDetailApprove');
-        if (appBtn) appBtn.addEventListener('click', () => savePatch({ status: 'done' }));
+        if (appBtn) appBtn.addEventListener('click', () => saveImmediate({ status: 'done' }, true));
         const rejBtn = document.getElementById('btnDetailReject');
-        if (rejBtn) rejBtn.addEventListener('click', () => openRejectModal(task.id));
+        if (rejBtn) rejBtn.addEventListener('click', async () => { await flushPendingTaskSave(false); openRejectModal(task.id); });
 
         const delBtn = document.getElementById('btnDelTask');
         if (delBtn) {
           delBtn.addEventListener('click', async () => {
             if (delBtn.dataset.confirm === '0') { delBtn.dataset.confirm = '1'; delBtn.textContent = 'Xác nhận xóa?'; delBtn.classList.add('soft-badge-error'); return; }
+            pendingTaskSave = null;
             await apiFetch('/api/tasks/' + encodeURIComponent(task.id), { method: 'DELETE' });
-            closeModal();
-            await loadWorkspaceState(true);
+            closeModal(true);
+            await loadWorkspaceState(true, false);
             showToast('Đã xóa công việc ' + task.id, 'warning');
           });
         }
@@ -1696,20 +1965,21 @@
         document.querySelectorAll('[data-sub-toggle]').forEach(cb => {
           cb.addEventListener('change', () => {
             const next = (task.subtasks || []).map(s => s.id === cb.dataset.subToggle ? Object.assign({}, s, { done: cb.checked }) : s);
-            savePatch({ subtasks: next });
+            saveImmediate({ subtasks: next }, true);
           });
         });
         document.querySelectorAll('[data-sub-del]').forEach(btn => {
           btn.addEventListener('click', () => {
             const next = (task.subtasks || []).filter(s => s.id !== btn.dataset.subDel);
-            savePatch({ subtasks: next });
+            saveImmediate({ subtasks: next }, true);
           });
         });
         document.getElementById('addSubForm').addEventListener('submit', e => {
           e.preventDefault();
           const text = document.getElementById('newSubInput').value.trim();
           if (!text) return;
-          savePatch({ subtasks: (task.subtasks || []).concat([{ id: 'st-' + Date.now(), text, done: false }]) });
+          document.getElementById('newSubInput').value = '';
+          saveImmediate({ subtasks: (task.subtasks || []).concat([{ id: 'st-' + Date.now(), text, done: false }]) }, true);
         });
 
         document.getElementById('photoUploadInput').addEventListener('change', async e => {
@@ -1718,13 +1988,13 @@
           try {
             showToast('Đang nén ảnh nghiệm thu...');
             const url = await compressImageFile(file);
-            await savePatch({ attachments: (task.attachments || []).concat([{ id: 'att-' + Date.now(), type: 'image', name: file.name, url }]) });
+            await saveImmediate({ attachments: (task.attachments || []).concat([{ id: 'att-' + Date.now(), type: 'image', name: file.name, url }]) }, true);
             showToast('Đã tải ảnh nghiệm thu thành công');
           } catch { showToast('Không thể đọc ảnh này', 'error'); }
         });
 
         document.querySelectorAll('[data-del-att]').forEach(btn => {
-          btn.addEventListener('click', () => savePatch({ attachments: (task.attachments || []).filter(a => a.id !== btn.dataset.delAtt) }));
+          btn.addEventListener('click', () => saveImmediate({ attachments: (task.attachments || []).filter(a => a.id !== btn.dataset.delAtt) }, true));
         });
         document.querySelectorAll('[data-zoom-img]').forEach(img => {
           img.addEventListener('click', () => {
@@ -1737,17 +2007,21 @@
 
         document.getElementById('addCmForm').addEventListener('submit', async e => {
           e.preventDefault();
-          const text = document.getElementById('newCmInput').value.trim();
+          const input = document.getElementById('newCmInput');
+          const text = input.value.trim();
           if (!text) return;
+          input.value = '';
+          await flushPendingTaskSave(false);
           try {
             await apiFetch('/api/tasks/' + encodeURIComponent(task.id) + '/comments', { method: 'POST', body: { text } });
-            await loadWorkspaceState(true);
-            openTaskDetailModal(task.id);
+            await loadWorkspaceState(true, false);
+            openTaskDetailModal(task.id, true);
           } catch (err) { showToast(err.message, 'error'); }
         });
       }
 
       function openRejectModal(taskId) {
+        state.openTaskId = null;
         openModal(
           '<div class="sheet-enter bg-[var(--card)] border border-[var(--border)] w-full sm:max-w-md sm:rounded-2xl rounded-t-2xl overflow-hidden shadow-2xl">' +
             '<div class="px-5 py-3.5 border-b border-[var(--card-border)] flex items-center justify-between"><h3 class="text-sm font-bold">Yêu cầu chỉnh sửa (' + escapeHtml(taskId) + ')</h3><button type="button" data-close-modal class="w-9 h-9 rounded-xl surface-hover cursor-pointer">✕</button></div>' +
@@ -1764,8 +2038,8 @@
           try {
             await apiFetch('/api/tasks/' + encodeURIComponent(taskId) + '/comments', { method: 'POST', body: { text: '[Yêu cầu chỉnh sửa] ' + reason } });
             await apiFetch('/api/tasks/' + encodeURIComponent(taskId), { method: 'PUT', body: { status: 'in_progress' } });
-            closeModal();
-            await loadWorkspaceState(true);
+            closeModal(true);
+            await loadWorkspaceState(true, false);
             showToast('Đã trả lại ' + taskId + ' cho nhân viên chỉnh sửa');
           } catch (err) { showToast(err.message, 'error'); }
         });
@@ -1805,8 +2079,25 @@
       }
 
       // =========================================================
-      // RENDER & EVENT BINDING
+      // RENDER WITH FOCUS PRESERVATION
       // =========================================================
+      function renderPreserveFocus() {
+        const active = document.activeElement;
+        const wasSearch = active && active.id === 'searchInput';
+        const selStart = wasSearch ? active.selectionStart : null;
+        const selEnd = wasSearch ? active.selectionEnd : null;
+        render();
+        if (wasSearch) {
+          const s = document.getElementById('searchInput');
+          if (s) {
+            s.focus();
+            if (selStart !== null && selEnd !== null) {
+              try { s.setSelectionRange(selStart, selEnd); } catch {}
+            }
+          }
+        }
+      }
+
       function render() {
         const root = document.getElementById('root');
         if (!state.token || !state.currentUser) {
@@ -1845,10 +2136,11 @@
             });
             state.token = res.token;
             state.currentUser = res.user;
+            if (res.storage) state.storage = res.storage;
             localStorage.setItem(TOKEN_KEY, res.token);
             state.loginLoading = false;
-            startSse();
-            await loadWorkspaceState(true);
+            startRealtimeSync();
+            await loadWorkspaceState(true, false);
             showToast('Chào mừng ' + res.user.name + '!');
           } catch (err) {
             state.loginLoading = false;
@@ -1862,6 +2154,15 @@
         document.querySelectorAll('[data-nav]').forEach(btn => {
           btn.addEventListener('click', () => { state.view = btn.dataset.nav; render(); });
         });
+        const syncBtn = document.getElementById('btnForceSync');
+        if (syncBtn) syncBtn.addEventListener('click', async () => {
+          await loadWorkspaceState(false, false);
+          if (!state.sseConnected) startSse();
+          showToast('Đã đồng bộ dữ liệu mới nhất!');
+        });
+        const setupDbBtn = document.getElementById('btnSetupCloudDb');
+        if (setupDbBtn) setupDbBtn.addEventListener('click', openCloudDbGuideModal);
+
         const inst = document.getElementById('btnInstallApp');
         if (inst) inst.addEventListener('click', openInstallModal);
         const notifs = document.getElementById('btnNotifs');
@@ -1878,9 +2179,8 @@
           openCreateTaskModal();
         });
 
-        // Filters
         const searchEl = document.getElementById('searchInput');
-        if (searchEl) searchEl.addEventListener('input', e => { state.search = e.target.value; render(); });
+        if (searchEl) searchEl.addEventListener('input', e => { state.search = e.target.value; renderPreserveFocus(); });
         const myBtn = document.getElementById('btnToggleMyTasks');
         if (myBtn) myBtn.addEventListener('click', () => { state.onlyMine = !state.onlyMine; render(); });
         const mobFil = document.getElementById('btnMobileFilterToggle');
@@ -1899,15 +2199,14 @@
           render();
         });
 
-        // Main content interactions
         const main = document.getElementById('mainContent');
         if (!main) return;
         main.querySelectorAll('[data-open-task]').forEach(el => el.addEventListener('click', () => openTaskDetailModal(el.dataset.openTask)));
         main.querySelectorAll('[data-quick-status]').forEach(btn => btn.addEventListener('click', async () => {
           try {
             await apiFetch('/api/tasks/' + encodeURIComponent(btn.dataset.quickStatus), { method: 'PUT', body: { status: btn.dataset.next } });
-            await loadWorkspaceState(true);
-            showToast('Đã cập nhật trạng thái công việc');
+            await loadWorkspaceState(true, false);
+            showToast('Đã cập nhật trạng thái & đồng bộ');
           } catch (err) { showToast(err.message, 'error'); }
         }));
         main.querySelectorAll('[data-reject-task]').forEach(btn => btn.addEventListener('click', () => openRejectModal(btn.dataset.rejectTask)));
@@ -1921,7 +2220,7 @@
           const active = btn.dataset.active === '1';
           try {
             await apiFetch('/api/users/' + encodeURIComponent(btn.dataset.toggleLock), { method: 'PUT', body: { active } });
-            await loadWorkspaceState(true);
+            await loadWorkspaceState(true, false);
             showToast(active ? 'Đã mở khóa tài khoản nhân viên' : 'Đã khóa tài khoản nhân viên', active ? 'success' : 'warning');
           } catch (err) { showToast(err.message, 'error'); }
         }));
@@ -1933,7 +2232,6 @@
         const setBtn = document.getElementById('btnManageSettings');
         if (setBtn) setBtn.addEventListener('click', openSettingsModal);
 
-        // Zalo view events
         main.querySelectorAll('[data-zalo-mode]').forEach(btn => btn.addEventListener('click', () => { state.zaloPreviewMode = btn.dataset.zaloMode; state.zaloCustomText = ''; render(); }));
         const zCopy = document.getElementById('btnCopyZaloBrief');
         if (zCopy) zCopy.addEventListener('click', () => {
@@ -1958,12 +2256,11 @@
               method: 'PUT',
               body: { zaloConfig: { groupName: document.getElementById('zaloGroupName').value.trim(), groupLink: document.getElementById('zaloGroupLink').value.trim() } }
             });
-            await loadWorkspaceState(true);
+            await loadWorkspaceState(true, false);
             showToast('Đã lưu cấu hình Group Zalo');
           } catch (err) { showToast(err.message, 'error'); }
         });
 
-        // Desktop Kanban Drag & Drop
         main.querySelectorAll('[data-task-card]').forEach(card => {
           card.addEventListener('dragstart', e => {
             state.draggedTaskId = card.dataset.taskCard;
@@ -1987,32 +2284,32 @@
             if (!id || !nextStatus) return;
             try {
               await apiFetch('/api/tasks/' + encodeURIComponent(id), { method: 'PUT', body: { status: nextStatus } });
-              await loadWorkspaceState(true);
-              showToast('Đã chuyển trạng thái ' + id);
+              await loadWorkspaceState(true, false);
+              showToast('Đã chuyển trạng thái ' + id + ' & đồng bộ');
             } catch (err) { showToast(err.message, 'error'); }
           });
         });
       }
 
-      // Modal close listeners
       document.getElementById('modalRoot').addEventListener('click', e => {
         if (e.target.id === 'modalRoot' || e.target.closest('[data-close-modal]')) {
           if (state.currentUser && state.currentUser.mustChangePassword && document.getElementById('forceChangePwdForm')) return;
-          closeModal();
+          closeModal(false);
         }
       });
       document.addEventListener('keydown', e => {
         if (e.key === 'Escape') {
           if (state.currentUser && state.currentUser.mustChangePassword && document.getElementById('forceChangePwdForm')) return;
-          closeModal();
+          closeModal(false);
         }
       });
 
-      // Boot
+      // Boot: show warm cache immediately on mobile, then sync live from server
       async function boot() {
         if (state.token) {
-          startSse();
-          await loadWorkspaceState(true);
+          if (loadWarmCache()) render();
+          startRealtimeSync();
+          await loadWorkspaceState(true, false);
         }
         render();
       }

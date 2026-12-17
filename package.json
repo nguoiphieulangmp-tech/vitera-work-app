@@ -1,10 +1,13 @@
 {
   "name": "vitera-work-app",
-  "version": "2.0.0",
-  "description": "Ứng dụng PWA quản lý công việc nội bộ Công ty TNHH Vitera — Hỗ trợ 03 Quản lý và tài khoản đăng nhập riêng cho từng nhân viên",
+  "version": "2.1.0",
+  "description": "Ứng dụng PWA quản lý công việc nội bộ Công ty TNHH Vitera — 03 Quản lý, tài khoản riêng từng nhân viên, lưu trữ vĩnh viễn và đồng bộ thời gian thực",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
   },
   "engines": {
     "node": ">=18.0.0"

@@ -1,56 +1,47 @@
-# Vitera Work — Ứng dụng Quản lý Công việc Công ty TNHH Vitera (PWA)
+# Vitera Work — Ứng dụng Quản lý Công việc Công ty TNHH Vitera (v2.1)
 
-Ứng dụng cho phép toàn bộ nhân viên **cài đặt trực tiếp lên điện thoại Android & iPhone**, đăng nhập bằng **tên đăng nhập và mật khẩu riêng** do Ban Quản lý cấp phát, hỗ trợ **03 tài khoản Quản lý** và đồng bộ trực tuyến thời gian thực.
+Ứng dụng Web/Mobile **PWA** cho phép toàn bộ nhân viên cài đặt trực tiếp lên điện thoại **Android & iPhone**, đăng nhập bằng **tên đăng nhập & mật khẩu riêng**, hỗ trợ **03 Quản lý**, **tự động lưu mọi chỉnh sửa (không mất dữ liệu khi thoát)** và **đồng bộ thời gian thực giữa điện thoại và máy tính**.
 
 ---
 
-## 1. Tài khoản khởi tạo mặc định
+## 1. QUAN TRỌNG: Gắn Database miễn phí vĩnh viễn trên Render (Không bao giờ mất dữ liệu!)
+
+Trên gói miễn phí của Render, ổ đĩa cục bộ sẽ tự động bị xóa mỗi khi máy chủ ngủ sau 15 phút không sử dụng. Để **dữ liệu tài khoản, mật khẩu và công việc lưu vĩnh viễn 100% miễn phí**:
+
+1. Truy cập **[https://neon.tech](https://neon.tech)** → đăng nhập bằng tài khoản GitHub → tạo 1 Project mới (tên `vitera-work`).
+2. Copy chuỗi **Connection string** (có dạng `postgresql://neondb_owner:...@ep-xxx.neon.tech/neondb?sslmode=require`).
+3. Mở dịch vụ trên **Render Dashboard** → chọn tab **Environment** → **Add Environment Variable**:
+   - **Key:** `DATABASE_URL`
+   - **Value:** dán chuỗi `postgresql://...` vừa copy.
+4. Bấm **Save, rebuild, and deploy**.
+5. Khi chạy xong, dưới logo Vitera Work sẽ hiện **`Cloud DB PostgreSQL (Vĩnh viễn)`** — từ lúc này mọi chỉnh sửa, tài khoản mới, đổi mật khẩu, ảnh nghiệm thu sẽ lưu bền vững mãi mãi và không bị đăng xuất khi Render ngủ!
+
+---
+
+## 2. Tài khoản khởi tạo mặc định
 
 ### 03 Tài khoản Quản lý
 | Cấp độ | Vai trò | Tên đăng nhập | Mật khẩu mặc định | Quyền hạn |
 |---|---|---|---|---|
-| **Quản lý 1** | Giám đốc (Quản trị tối cao) | `admin1` | `Vitera@111` | Toàn quyền + quản lý tài khoản của Quản lý 2 & 3 và toàn bộ nhân viên |
+| **Quản lý 1** | Giám đốc (Quản trị tối cao) | `admin1` | `Vitera@111` | Toàn quyền + quản trị tài khoản Quản lý 2, 3 và toàn bộ nhân viên + khôi phục sao lưu |
 | **Quản lý 2** | Phó Giám đốc Điều hành | `admin2` | `Vitera@222` | Giao/duyệt/xóa việc toàn công ty + tạo/đổi MK/khóa tài khoản nhân viên |
 | **Quản lý 3** | Trưởng điều hành | `admin3` | `Vitera@333` | Giao/duyệt/xóa việc toàn công ty + tạo/đổi MK/khóa tài khoản nhân viên |
 
 ### 06 Tài khoản Nhân viên mẫu (mật khẩu mặc định: `123456`)
-- `quan.nm` — Nguyễn Minh Quân (Kinh doanh)
-- `ha.tt` — Trần Thu Hà (Hành chính - Nhân sự)
-- `nam.lh` — Lê Hoàng Nam (Kỹ thuật & IT)
-- `linh.pn` — Phạm Ngọc Linh (Marketing)
-- `dat.vt` — Võ Thành Đạt (Vận hành & Kho lạnh)
-- `dung.dm` — Đặng Mỹ Dung (Kế toán - Tài chính)
-
-> **Quan trọng:** Sau lần đăng nhập đầu tiên bằng `admin1`, vào mục **Nhân sự & TK** để đổi mật khẩu của cả 03 quản lý và cấp tài khoản thật cho nhân viên công ty.
+`quan.nm`, `ha.tt`, `nam.lh`, `linh.pn`, `dat.vt`, `dung.dm`
 
 ---
 
-## 2. Cách đưa ứng dụng lên mạng để nhân viên tải về điện thoại
+## 3. Đồng bộ thời gian thực Điện thoại ↔ Máy tính & Tự động lưu
+- **Tự động lưu tức thì:** Mọi thay đổi tiêu đề, mô tả, trạng thái, hạn chót, checklist, ảnh nghiệm thu được tự động lưu ngay lập tức (kể cả khi người dùng bấm thoát ứng dụng hoặc chuyển sang Zalo).
+- **Đồng bộ 3 lớp:** Server-Sent Events (SSE tức thì < 1 giây) + tự đồng bộ lại ngay khi mở khóa màn hình điện thoại (`visibilitychange`/`focus`) + kiểm tra chênh lệch nhẹ mỗi 4 giây.
+- **Giữ phiên đăng nhập bền vững:** Token ký số HMAC-SHA256 giữ người dùng đăng nhập xuyên suốt 30 ngày ngay cả khi máy chủ khởi động lại, nhưng thu hồi tức thì nếu Quản lý khóa tài khoản hoặc đổi mật khẩu.
 
-### Cách A — Triển khai miễn phí trên Render / Railway (Khuyên dùng)
-1. Đưa thư mục `vitera-work-app/` lên 1 repository GitHub (riêng tư hoặc công khai).
-2. Vào [render.com](https://render.com) → chọn **New + → Web Service** → kết nối repository vừa tạo.
-3. Cấu hình:
-   - **Runtime:** Node
-   - **Build Command:** để trống
-   - **Start Command:** `node server.js`
-4. Sau 1 phút sẽ có đường link HTTPS riêng (ví dụ: `https://vitera-work.onrender.com`).
+---
 
-> Lưu ý lưu trữ lâu dài trên Render gói miễn phí: nên gắn Persistent Disk vào đường dẫn `/app/data` (hoặc dùng nút **Sao lưu JSON** định kỳ trong mục Tài khoản của Quản lý).
-
-### Cách B — Chạy ngay trên máy tính công ty (Mạng Wi-Fi nội bộ / VPS)
-Chỉ cần cài **Node.js 18+**, mở Terminal trong thư mục `vitera-work-app/` và chạy:
+## 4. Chạy trên máy chủ nội bộ
 
 ```bash
+npm install
 node server.js
 ```
-
-Ứng dụng chạy tại `http://localhost:3000` (hoặc `http://<IP-máy-chủ>:3000` cho điện thoại cùng mạng Wi-Fi).
-
----
-
-## 3. Hướng dẫn nhân viên cài App về màn hình chính điện thoại
-
-1. Quản lý vào **Nhân sự & TK → + Cấp tài khoản nhân viên**, nhập tên nhân viên rồi bấm **Tạo & Copy gửi Zalo** — hệ thống tự soạn sẵn tin nhắn chứa link App + tên đăng nhập + mật khẩu để gửi Zalo cho từng người.
-2. **Trên Android (Google Chrome):** Mở link → bấm nút **📲 Cài App** (hoặc dấu `⋮` → **Cài đặt ứng dụng**).
-3. **Trên iPhone (Safari):** Mở link bằng Safari → nhấn nút **Chia sẻ (⬆️)** → chọn **Thêm vào MH chính (Add to Home Screen)** → **Thêm**.

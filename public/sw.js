@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vitera-work-shell-v2';
+const CACHE_NAME = 'vitera-work-shell-v3';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -28,12 +28,10 @@ self.addEventListener('fetch', event => {
   const req = event.request;
   const url = new URL(req.url);
 
-  // Never cache API calls or SSE streams
   if (url.pathname.startsWith('/api/') || req.method !== 'GET') {
     return;
   }
 
-  // Network-first for HTML, cache-first fallback for static shell
   if (req.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') {
     event.respondWith(
       fetch(req)
