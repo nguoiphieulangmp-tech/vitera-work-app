@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vitera-work-shell-v3';
+const CACHE_NAME = 'vitera-work-shell-v4';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -22,6 +22,25 @@ self.addEventListener('activate', event => {
     )
   );
   self.clients.claim();
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  const taskId = event.notification && event.notification.data ? event.notification.data.taskId : '';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
+      for (const client of clientList) {
+        if ('focus' in client) {
+          client.focus();
+          if (taskId) client.postMessage({ type: 'OPEN_TASK', taskId });
+          return;
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(taskId ? '/?task=' + encodeURIComponent(taskId) : '/');
+      }
+    })
+  );
 });
 
 self.addEventListener('fetch', event => {

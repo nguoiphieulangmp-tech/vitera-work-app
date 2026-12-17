@@ -100,6 +100,20 @@
       const TOKEN_KEY = 'vitera_pwa_token_v2';
       const THEME_KEY = 'vitera_pwa_theme_v2';
       const CACHE_KEY = 'vitera_pwa_state_cache_v3';
+      const SOUND_KEY = 'vitera_pwa_sound_v1';
+
+      const NOTIF_META = {
+        task_assigned: { icon: '📌', label: 'Giao việc mới', badge: 'soft-badge-primary' },
+        task_reassigned: { icon: '🔄', label: 'Bàn giao việc', badge: 'soft-badge-muted' },
+        task_review_requested: { icon: '⏳', label: 'Chờ duyệt', badge: 'soft-badge-warning' },
+        task_approved: { icon: '✅', label: 'Đã duyệt', badge: 'soft-badge-success' },
+        task_rejected: { icon: '↩️', label: 'Yêu cầu sửa', badge: 'soft-badge-error' },
+        status_changed: { icon: '🔄', label: 'Đổi trạng thái', badge: 'soft-badge-primary' },
+        comment: { icon: '💬', label: 'Tin nhắn mới', badge: 'soft-badge-primary' },
+        photo_uploaded: { icon: '📷', label: 'Ảnh nghiệm thu', badge: 'soft-badge-success' },
+        task_updated: { icon: '✏️', label: 'Cập nhật việc', badge: 'soft-badge-warning' },
+        task_deleted: { icon: '🗑️', label: 'Hủy công việc', badge: 'soft-badge-error' }
+      };
 
       const STATUSES = [
         { id: 'todo', label: 'Cần làm', shortLabel: 'Cần làm', colorVar: '--muted-foreground', nextStatus: 'in_progress', nextLabel: 'Bắt đầu' },
@@ -120,6 +134,7 @@
       const state = {
         token: localStorage.getItem(TOKEN_KEY) || '',
         theme: localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light',
+        soundEnabled: localStorage.getItem(SOUND_KEY) !== '0',
         revision: 0,
         storage: { mode: 'file', label: 'Đang kiểm tra...', persistent: true, isEphemeralWarning: false },
         currentUser: null,
@@ -127,6 +142,10 @@
         departments: [],
         tasks: [],
         activities: [],
+        notifications: [],
+        unreadNotificationCount: 0,
+        notifTab: 'interactions',
+        notifModalOpen: false,
         settings: { requireManagerApproval: true, allowEmployeeCreateTask: true, employeeSeeCompanyTasks: false },
         zaloConfig: {},
         zaloLogs: [],
@@ -159,14 +178,22 @@
       let sseBackoffMs = 2000;
       let pollTimer = null;
       let deferredInstallPrompt = null;
+      let swRegistration = null;
+      let seenNotifIds = new Set();
+      let initialNotifsLoaded = false;
 
       // Auto-save controller for open task modal
       let pendingTaskSave = null; // { taskId, timer, patchFn }
 
-      // PWA Registration
+      // PWA Registration + Deep link from OS notification click
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', () => {
-          navigator.serviceWorker.register('/sw.js').catch(() => {});
+          navigator.serviceWorker.register('/sw.js').then(reg => { swRegistration = reg; }).catch(() => {});
+        });
+        navigator.serviceWorker.addEventListener('message', ev => {
+          if (ev.data && ev.data.type === 'OPEN_TASK' && ev.data.taskId) {
+            openTaskDetailModal(ev.data.taskId);
+          }
         });
       }
       window.addEventListener('beforeinstallprompt', e => {
@@ -296,6 +323,103 @@
         }, 2800);
       }
 
+      function playNotifChime() {
+        if (!state.soundEnabled) return;
+        try {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return;
+          const ctx = new Ctx();
+          const now = ctx.currentTime;
+          [880, 1174.66].forEach((freq, idx) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freq, now + idx * 0.11);
+            gain.gain.setValueAtTime(0.0001, now + idx * 0.11);
+            gain.gain.exponentialRampToValueAtTime(0.09, now + idx * 0.11 + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.24);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now + idx * 0.11);
+            osc.stop(now + idx * 0.11 + 0.25);
+          });
+          setTimeout(() => ctx.close().catch(() => {}), 600);
+        } catch {}
+      }
+
+      function showOsNotification(notif) {
+        try {
+          if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+          const meta = NOTIF_META[notif.type] || { icon: '🔔' };
+          const title = meta.icon + ' ' + (notif.title || 'Vitera Work');
+          const opts = {
+            body: notif.message || '',
+            icon: '/icon-192.png',
+            badge: '/icon-192.png',
+            tag: notif.id,
+            data: { taskId: notif.taskId || '' }
+          };
+          if (swRegistration && swRegistration.showNotification) {
+            swRegistration.showNotification(title, opts).catch(() => {});
+          } else {
+            const n = new Notification(title, opts);
+            n.onclick = () => {
+              window.focus();
+              if (notif.taskId) openTaskDetailModal(notif.taskId);
+              n.close();
+            };
+          }
+        } catch {}
+      }
+
+      async function markNotificationRead(notifId) {
+        const local = state.notifications.find(n => n.id === notifId);
+        if (local && !local.read) {
+          local.read = true;
+          state.unreadNotificationCount = state.notifications.filter(n => !n.read).length;
+          saveWarmCache();
+          renderPreserveFocus();
+          try { await apiFetch('/api/notifications/' + encodeURIComponent(notifId) + '/read', { method: 'POST' }); } catch {}
+        }
+      }
+
+      function handleIncomingNotification(notif) {
+        if (!notif || !notif.id || seenNotifIds.has(notif.id)) return;
+        seenNotifIds.add(notif.id);
+        if (!state.notifications.some(n => n.id === notif.id)) {
+          state.notifications.unshift(notif);
+          if (state.notifications.length > 60) state.notifications = state.notifications.slice(0, 60);
+          state.unreadNotificationCount = state.notifications.filter(n => !n.read).length;
+        }
+        playNotifChime();
+        showOsNotification(notif);
+
+        const meta = NOTIF_META[notif.type] || { icon: '🔔', label: 'Thông báo' };
+        const root = document.getElementById('toastRoot');
+        const el = document.createElement('button');
+        el.type = 'button';
+        el.className = 'toast-enter pointer-events-auto text-left bg-[var(--card)] border-2 border-[var(--primary)] rounded-xl shadow-xl p-3 flex items-start gap-2.5 text-xs text-[var(--foreground)] cursor-pointer hover:opacity-95 w-full';
+        el.innerHTML =
+          '<span class="text-base leading-none mt-0.5 shrink-0">' + meta.icon + '</span>' +
+          '<div class="min-w-0 flex-1">' +
+            '<div class="font-bold text-[var(--primary)] truncate">' + escapeHtml(notif.title || meta.label) + '</div>' +
+            '<div class="text-xs text-[var(--foreground)] leading-snug mt-0.5">' + escapeHtml(notif.message) + '</div>' +
+            (notif.taskId ? '<div class="text-xs font-semibold text-[var(--link)] mt-1">Nhấn để mở ' + escapeHtml(notif.taskId) + ' ›</div>' : '') +
+          '</div>';
+        el.addEventListener('click', () => {
+          el.remove();
+          markNotificationRead(notif.id);
+          if (notif.taskId) openTaskDetailModal(notif.taskId);
+          else openNotificationModal();
+        });
+        root.appendChild(el);
+        setTimeout(() => {
+          el.style.opacity = '0';
+          el.style.transition = 'opacity 0.25s ease';
+          setTimeout(() => el.remove(), 260);
+        }, 6000);
+      }
+
       function copyText(text) {
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(text).then(() => showToast('Đã sao chép vào bộ nhớ tạm!')).catch(() => fallbackCopy(text));
@@ -349,6 +473,8 @@
             departments: state.departments,
             tasks: state.tasks,
             activities: state.activities,
+            notifications: state.notifications,
+            unreadNotificationCount: state.unreadNotificationCount,
             settings: state.settings,
             zaloConfig: state.zaloConfig,
             zaloLogs: state.zaloLogs
@@ -369,6 +495,9 @@
             state.departments = cached.departments || [];
             state.tasks = cached.tasks || [];
             state.activities = cached.activities || [];
+            state.notifications = Array.isArray(cached.notifications) ? cached.notifications : [];
+            state.unreadNotificationCount = state.notifications.filter(n => !n.read).length;
+            state.notifications.forEach(n => seenNotifIds.add(n.id));
             state.settings = cached.settings || state.settings;
             state.zaloConfig = cached.zaloConfig || {};
             state.zaloLogs = cached.zaloLogs || [];
@@ -403,6 +532,10 @@
         state.token = '';
         state.currentUser = null;
         state.revision = 0;
+        state.notifications = [];
+        state.unreadNotificationCount = 0;
+        seenNotifIds = new Set();
+        initialNotifsLoaded = false;
         localStorage.removeItem(TOKEN_KEY);
         localStorage.removeItem(CACHE_KEY);
         closeModal(true);
@@ -432,14 +565,14 @@
                 }
               } else if (msg.type === 'presence') {
                 updateSyncUi();
+              } else if (msg.type === 'notification' && msg.notification) {
+                handleIncomingNotification(msg.notification);
+                saveWarmCache();
+                renderPreserveFocus();
+                if (state.notifModalOpen) openNotificationModal();
               } else if (msg.type === 'sync') {
                 if (typeof msg.revision === 'number' && msg.revision > state.revision) {
-                  const fromOther = msg.actorId && state.currentUser && msg.actorId !== state.currentUser.id;
-                  loadWorkspaceState(true, false).then(() => {
-                    if (fromOther && msg.actorName) {
-                      showToast('🔄 ' + msg.actorName + ' vừa đồng bộ dữ liệu' + (msg.taskId ? ' (' + msg.taskId + ')' : ''));
-                    }
-                  });
+                  loadWorkspaceState(true, false);
                 }
               }
             } catch {}
@@ -540,6 +673,19 @@
           state.departments = res.departments || [];
           state.tasks = res.tasks || [];
           state.activities = res.activities || [];
+
+          const incomingNotifs = Array.isArray(res.notifications) ? res.notifications : [];
+          if (!initialNotifsLoaded) {
+            incomingNotifs.forEach(n => seenNotifIds.add(n.id));
+            initialNotifsLoaded = true;
+          } else {
+            const newlyArrived = incomingNotifs.filter(n => !n.read && !seenNotifIds.has(n.id));
+            newlyArrived.slice(0, 3).reverse().forEach(n => handleIncomingNotification(n));
+            incomingNotifs.forEach(n => seenNotifIds.add(n.id));
+          }
+          state.notifications = incomingNotifs;
+          state.unreadNotificationCount = incomingNotifs.filter(n => !n.read).length;
+
           state.settings = res.settings || state.settings;
           state.zaloConfig = res.zaloConfig || {};
           state.zaloLogs = res.zaloLogs || [];
@@ -548,8 +694,9 @@
           saveWarmCache();
           renderPreserveFocus();
 
-          // Live-refresh open Task Detail Modal if user isn't actively typing in title/desc
-          if (state.openTaskId && !pendingTaskSave) {
+          if (state.notifModalOpen) {
+            openNotificationModal();
+          } else if (state.openTaskId && !pendingTaskSave) {
             const activeEl = document.activeElement;
             const typingInModal = activeEl && (activeEl.id === 'dtTitle' || activeEl.id === 'dtDesc' || activeEl.id === 'newCmInput' || activeEl.id === 'newSubInput');
             if (!typingInModal) {
@@ -775,7 +922,8 @@
       function renderAppShell() {
         const mgr = isManager();
         const notifs = getNotificationItems();
-        const notifTotal = notifs.overdue.length + notifs.dueToday.length + notifs.pendingReview.length;
+        const alertCount = notifs.overdue.length + notifs.dueToday.length + notifs.pendingReview.length;
+        const notifTotal = (state.unreadNotificationCount || 0) + alertCount;
         const showFilterBar = state.view === 'kanban' || state.view === 'list';
 
         const roleLabel = isSuperAdmin()
@@ -859,7 +1007,7 @@
           '</header>' +
 
           (mgr && state.storage && state.storage.isEphemeralWarning
-            ? '<div class="bg-[var(--card)] border-b border-[var(--card-border)]"><div class="max-w-7xl mx-auto px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs soft-badge-warning"><span>⚠️ <strong>Cảnh báo lưu trữ Render Free:</strong> Chưa gắn Cloud Database (<code>DATABASE_URL</code>) nên dữ liệu sẽ đặt lại khi Render ngủ sau 15 phút.</span><button type="button" id="btnSetupCloudDb" class="px-3 py-1 rounded-lg font-bold cursor-pointer shrink-0" style="background: var(--warning); color: #fff;">Gắn DB miễn phí vĩnh viễn (1 phút)</button></div></div>'
+            ? '<div class="bg-[var(--card)] border-b border-[var(--card-border)]"><div class="max-w-7xl mx-auto px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs soft-badge-warning"><span>⚠️ <strong>Cảnh báo lưu trữ Render Free:</strong> ' + (state.storage.error ? escapeHtml(state.storage.error) : 'Chưa gắn Cloud Database (<code>DATABASE_URL</code>) nên dữ liệu sẽ đặt lại khi Render ngủ sau 15 phút.') + '</span><button type="button" id="btnSetupCloudDb" class="px-3 py-1 rounded-lg font-bold cursor-pointer shrink-0" style="background: var(--warning); color: #fff;">Gắn DB miễn phí vĩnh viễn (1 phút)</button></div></div>'
             : '') +
 
           (showFilterBar ? renderFilterBar() : '') +
@@ -1344,6 +1492,7 @@
       async function closeModal(skipFlush) {
         if (!skipFlush) await flushPendingTaskSave(false);
         state.openTaskId = null;
+        state.notifModalOpen = false;
         const root = document.getElementById('modalRoot');
         root.classList.add('hidden');
         root.innerHTML = '';
@@ -2046,20 +2195,109 @@
       }
 
       function openNotificationModal() {
+        state.openTaskId = null;
+        state.notifModalOpen = true;
         const { overdue, dueToday, pendingReview } = getNotificationItems();
-        const item = (t, tag, cls) => '<button type="button" data-open-task="' + escapeHtml(t.id) + '" class="w-full text-left p-3 rounded-xl bg-[var(--background)] border border-[var(--card-border)] surface-hover flex items-center justify-between gap-2 cursor-pointer"><div class="min-w-0"><span class="px-2 py-0.5 rounded text-xs font-semibold ' + cls + '">' + tag + '</span><p class="text-xs font-bold truncate mt-1">' + escapeHtml(t.title) + '</p></div><span>›</span></button>';
+        const alertCount = overdue.length + dueToday.length + pendingReview.length;
+        const interactions = state.notifications || [];
+        const unreadCount = interactions.filter(n => !n.read).length;
+
+        const osPerm = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+        const osBtnHtml = osPerm === 'default'
+          ? '<button type="button" id="btnReqOsNotif" class="w-full p-2.5 rounded-xl soft-badge-primary text-xs font-semibold flex items-center justify-between gap-2 cursor-pointer"><span>🔔 Bật thông báo nổi trên điện thoại / máy tính</span><span class="px-2 py-0.5 rounded-lg font-bold" style="background:var(--primary);color:var(--primary-foreground);">Bật ngay</span></button>'
+          : (osPerm === 'granted'
+              ? '<div class="px-3 py-2 rounded-xl soft-badge-success text-xs font-medium flex items-center justify-between"><span>✓ Đã bật thông báo nổi trên thiết bị</span><span>Sẵn sàng</span></div>'
+              : '');
+
+        const interactionRows = interactions.length === 0
+          ? '<div class="py-10 text-center text-xs text-[var(--muted-foreground)] space-y-1"><p class="font-semibold">Chưa có tương tác mới nào</p><p>Khi có ai giao việc, chuyển trạng thái, duyệt việc hoặc gửi tin nhắn cho bạn, thông báo sẽ hiện ngay tại đây.</p></div>'
+          : interactions.map(n => {
+              const meta = NOTIF_META[n.type] || { icon: '🔔', label: 'Thông báo', badge: 'soft-badge-primary' };
+              return '<button type="button" data-notif-item="' + escapeHtml(n.id) + '" data-notif-task="' + escapeHtml(n.taskId || '') + '" class="w-full text-left p-3 rounded-xl border transition-colors flex items-start gap-2.5 cursor-pointer surface-hover ' + (n.read ? 'bg-[var(--background)] border-[var(--card-border)] opacity-80' : 'bg-[var(--background)] border-[var(--primary)]') + '">' +
+                '<span class="text-base leading-none mt-0.5 shrink-0">' + meta.icon + '</span>' +
+                '<div class="min-w-0 flex-1">' +
+                  '<div class="flex items-center justify-between gap-2">' +
+                    '<span class="px-1.5 py-0.5 rounded text-xs font-semibold ' + meta.badge + '">' + escapeHtml(n.title || meta.label) + '</span>' +
+                    '<span class="text-xs text-[var(--muted-foreground)] shrink-0">' + escapeHtml(formatTimeVN(n.createdAt)) + '</span>' +
+                  '</div>' +
+                  '<p class="text-xs text-[var(--foreground)] mt-1 leading-snug ' + (n.read ? '' : 'font-semibold') + '">' + escapeHtml(n.message) + '</p>' +
+                '</div>' +
+                (!n.read ? '<span class="w-2.5 h-2.5 rounded-full shrink-0 mt-1.5" style="background: var(--primary);" title="Chưa đọc"></span>' : '') +
+              '</button>';
+            }).join('');
+
+        const alertItem = (t, tag, cls) => '<button type="button" data-alert-task="' + escapeHtml(t.id) + '" class="w-full text-left p-3 rounded-xl bg-[var(--background)] border border-[var(--card-border)] surface-hover flex items-center justify-between gap-2 cursor-pointer"><div class="min-w-0"><span class="px-2 py-0.5 rounded text-xs font-semibold ' + cls + '">' + tag + '</span><p class="text-xs font-bold truncate mt-1">' + escapeHtml(t.id + ' — ' + t.title) + '</p></div><span>›</span></button>';
+        const alertRows = (overdue.length || dueToday.length || pendingReview.length)
+          ? overdue.map(t => alertItem(t, 'Quá hạn', 'soft-badge-error')).join('') +
+            dueToday.map(t => alertItem(t, 'Hạn hôm nay', 'soft-badge-warning')).join('') +
+            pendingReview.map(t => alertItem(t, 'Chờ duyệt', 'soft-badge-primary')).join('')
+          : '<p class="text-xs text-center text-[var(--muted-foreground)] py-8">Không có cảnh báo hạn chót hay việc chờ duyệt nào!</p>';
+
         openModal(
-          '<div class="sheet-enter bg-[var(--card)] border border-[var(--border)] w-full sm:max-w-md sm:rounded-2xl rounded-t-2xl max-h-[85vh] flex flex-col overflow-hidden shadow-2xl">' +
-            '<div class="px-5 py-3.5 border-b border-[var(--card-border)] flex items-center justify-between"><h3 class="text-sm font-bold">Trung tâm Thông báo</h3><button type="button" data-close-modal class="w-9 h-9 rounded-xl surface-hover cursor-pointer">✕</button></div>' +
-            '<div class="p-4 overflow-y-auto thin-scroll space-y-3">' +
-              overdue.map(t => item(t, 'Quá hạn', 'soft-badge-error')).join('') +
-              dueToday.map(t => item(t, 'Hạn hôm nay', 'soft-badge-warning')).join('') +
-              pendingReview.map(t => item(t, 'Chờ duyệt', 'soft-badge-primary')).join('') +
-              ((!overdue.length && !dueToday.length && !pendingReview.length) ? '<p class="text-xs text-center text-[var(--muted-foreground)] py-6">Không có cảnh báo khẩn nào!</p>' : '') +
+          '<div class="sheet-enter bg-[var(--card)] border border-[var(--border)] w-full sm:max-w-lg sm:rounded-2xl rounded-t-2xl max-h-[88vh] flex flex-col overflow-hidden shadow-2xl">' +
+            '<div class="px-5 py-3.5 border-b border-[var(--card-border)] flex items-center justify-between gap-2">' +
+              '<h3 class="text-sm font-bold">🔔 Trung tâm Thông báo</h3>' +
+              '<div class="flex items-center gap-1.5">' +
+                '<button type="button" id="btnToggleSound" title="Bật/tắt âm chuông thông báo" class="h-8 px-2.5 rounded-lg border border-[var(--border)] bg-[var(--background)] text-xs font-semibold cursor-pointer surface-hover">' + (state.soundEnabled ? '🔊 Chuông' : '🔇 Tắt tiếng') + '</button>' +
+                (unreadCount > 0 ? '<button type="button" id="btnMarkAllRead" class="h-8 px-2.5 rounded-lg text-xs font-semibold soft-badge-primary cursor-pointer">✓ Đọc hết</button>' : '') +
+                '<button type="button" data-close-modal class="w-8 h-8 rounded-xl surface-hover cursor-pointer">✕</button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="px-4 pt-3 flex items-center gap-2">' +
+              '<button type="button" data-ntab="interactions" class="flex-1 h-9 rounded-xl text-xs font-bold cursor-pointer" style="' + (state.notifTab === 'interactions' ? 'background:var(--primary);color:var(--primary-foreground);' : 'background:var(--background);border:1px solid var(--border);color:var(--muted-foreground);') + '">Tương tác mới (' + unreadCount + ')</button>' +
+              '<button type="button" data-ntab="alerts" class="flex-1 h-9 rounded-xl text-xs font-bold cursor-pointer" style="' + (state.notifTab === 'alerts' ? 'background:var(--primary);color:var(--primary-foreground);' : 'background:var(--background);border:1px solid var(--border);color:var(--muted-foreground);') + '">Hạn chót &amp; Duyệt (' + alertCount + ')</button>' +
+            '</div>' +
+            '<div class="p-4 overflow-y-auto thin-scroll space-y-2.5">' +
+              osBtnHtml +
+              (state.notifTab === 'interactions' ? interactionRows : alertRows) +
             '</div>' +
           '</div>'
         );
-        document.querySelectorAll('#modalRoot [data-open-task]').forEach(btn => btn.addEventListener('click', () => openTaskDetailModal(btn.dataset.openTask)));
+
+        document.querySelectorAll('[data-ntab]').forEach(b => b.addEventListener('click', () => {
+          state.notifTab = b.dataset.ntab;
+          openNotificationModal();
+        }));
+        const sndBtn = document.getElementById('btnToggleSound');
+        if (sndBtn) sndBtn.addEventListener('click', () => {
+          state.soundEnabled = !state.soundEnabled;
+          localStorage.setItem(SOUND_KEY, state.soundEnabled ? '1' : '0');
+          if (state.soundEnabled) playNotifChime();
+          openNotificationModal();
+        });
+        const reqOs = document.getElementById('btnReqOsNotif');
+        if (reqOs) reqOs.addEventListener('click', async () => {
+          try {
+            const p = await Notification.requestPermission();
+            if (p === 'granted') showToast('Đã bật thông báo đẩy trên thiết bị!');
+            else showToast('Bạn có thể bật lại quyền thông báo trong cài đặt trình duyệt', 'warning');
+          } catch {}
+          openNotificationModal();
+        });
+        const readAllBtn = document.getElementById('btnMarkAllRead');
+        if (readAllBtn) readAllBtn.addEventListener('click', async () => {
+          state.notifications.forEach(n => { n.read = true; });
+          state.unreadNotificationCount = 0;
+          saveWarmCache();
+          renderPreserveFocus();
+          openNotificationModal();
+          try { await apiFetch('/api/notifications/read-all', { method: 'POST' }); } catch {}
+        });
+        document.querySelectorAll('[data-notif-item]').forEach(btn => btn.addEventListener('click', async () => {
+          const nid = btn.dataset.notifItem;
+          const tid = btn.dataset.notifTask;
+          await markNotificationRead(nid);
+          if (tid && state.tasks.some(t => t.id === tid)) {
+            state.notifModalOpen = false;
+            openTaskDetailModal(tid);
+          } else {
+            openNotificationModal();
+          }
+        }));
+        document.querySelectorAll('[data-alert-task]').forEach(btn => btn.addEventListener('click', () => {
+          state.notifModalOpen = false;
+          openTaskDetailModal(btn.dataset.alertTask);
+        }));
       }
 
       function exportCsv() {
@@ -2310,6 +2548,12 @@
           if (loadWarmCache()) render();
           startRealtimeSync();
           await loadWorkspaceState(true, false);
+          try {
+            const urlTask = new URLSearchParams(window.location.search).get('task');
+            if (urlTask && state.tasks.some(t => t.id === urlTask)) {
+              openTaskDetailModal(urlTask);
+            }
+          } catch {}
         }
         render();
       }

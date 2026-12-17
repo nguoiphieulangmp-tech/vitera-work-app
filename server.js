@@ -480,7 +480,8 @@ function buildSeedDb() {
       deptFilter: 'all',
       lastSentDate: ''
     },
-    zaloLogs: []
+    zaloLogs: [],
+    notifications: []
   };
 }
 
@@ -494,6 +495,7 @@ function normalizeDb(raw) {
     users: Array.isArray(raw.users) && raw.users.length ? raw.users.map(u => ({ ...u, tokenVersion: Number(u.tokenVersion || 1) })) : seed.users,
     tasks: Array.isArray(raw.tasks) ? raw.tasks : seed.tasks,
     activities: Array.isArray(raw.activities) ? raw.activities : [],
+    notifications: Array.isArray(raw.notifications) ? raw.notifications : [],
     settings: { ...seed.settings, ...(raw.settings || {}) },
     zaloConfig: { ...seed.zaloConfig, ...(raw.zaloConfig || {}) },
     zaloLogs: Array.isArray(raw.zaloLogs) ? raw.zaloLogs : []
@@ -506,22 +508,45 @@ function normalizeDb(raw) {
 // =========================================================
 let pgPool = null;
 let storageMode = 'file';
+let lastStorageError = '';
 let writeQueue = Promise.resolve();
+
+function sanitizeDatabaseUrl(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  // Handle accidental copy-paste like: psql 'postgresql://...' or DATABASE_URL="postgresql://..."
+  s = s.replace(/^DATABASE_URL\s*=\s*/i, '').trim();
+  s = s.replace(/^psql\s+/i, '').trim();
+  if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
+    s = s.slice(1, -1).trim();
+  }
+  try {
+    const u = new URL(s);
+    // Avoid channel_binding=require SCRAM incompatibility on some Node/OpenSSL builds
+    if (u.searchParams.has('channel_binding')) {
+      u.searchParams.delete('channel_binding');
+    }
+    return u.toString();
+  } catch {
+    return s;
+  }
+}
 
 function getStorageInfo() {
   const isRender = Boolean(process.env.RENDER || process.env.RENDER_SERVICE_ID);
   const hasDisk = Boolean(process.env.RENDER_PERSISTENT_DISK || (DATA_DIR !== path.join(__dirname, 'data')));
   if (storageMode === 'postgres') {
-    return { mode: 'postgres', label: 'Cloud DB PostgreSQL (Vĩnh viễn)', persistent: true, isEphemeralWarning: false };
+    return { mode: 'postgres', label: 'Cloud DB PostgreSQL (Vĩnh viễn)', persistent: true, isEphemeralWarning: false, error: '' };
   }
   if (storageMode === 'upstash') {
-    return { mode: 'upstash', label: 'Cloud DB Upstash (Vĩnh viễn)', persistent: true, isEphemeralWarning: false };
+    return { mode: 'upstash', label: 'Cloud DB Upstash (Vĩnh viễn)', persistent: true, isEphemeralWarning: false, error: '' };
   }
   return {
     mode: 'file',
     label: isRender && !hasDisk ? 'Lưu tạm Render (Cần gắn DB)' : 'Lưu ổ đĩa nội bộ',
     persistent: !(isRender && !hasDisk),
-    isEphemeralWarning: Boolean(isRender && !hasDisk)
+    isEphemeralWarning: Boolean(isRender && !hasDisk),
+    error: lastStorageError
   };
 }
 
@@ -564,7 +589,7 @@ async function upstashRequest(commandArr) {
 
 async function initStorageAndLoadDb() {
   // 1. Try PostgreSQL (Neon / Supabase / Render Postgres)
-  const dbUrl = (process.env.DATABASE_URL || '').trim();
+  const dbUrl = sanitizeDatabaseUrl(process.env.DATABASE_URL);
   if (dbUrl) {
     try {
       const { Pool } = require('pg');
@@ -573,7 +598,13 @@ async function initStorageAndLoadDb() {
         connectionString: dbUrl,
         ssl: isLocal ? false : { rejectUnauthorized: false },
         max: 5,
-        idleTimeoutMillis: 30000
+        idleTimeoutMillis: 20000,
+        connectionTimeoutMillis: 8000,
+        query_timeout: 10000
+      });
+      // Prevent unhandled error crashes when Neon auto-suspends idle connections
+      pgPool.on('error', err => {
+        console.error('[Storage] PostgreSQL idle client error (handled):', err.message);
       });
       await pgPool.query(`
         CREATE TABLE IF NOT EXISTS vitera_store (
@@ -583,6 +614,7 @@ async function initStorageAndLoadDb() {
         )
       `);
       storageMode = 'postgres';
+      lastStorageError = '';
       const res = await pgPool.query('SELECT payload FROM vitera_store WHERE store_key = $1', [DB_STORE_KEY]);
       if (res.rows.length > 0 && res.rows[0].payload) {
         console.log('[Storage] Loaded persistent DB from PostgreSQL');
@@ -596,8 +628,12 @@ async function initStorageAndLoadDb() {
       console.log('[Storage] Initialized new persistent DB in PostgreSQL');
       return initial;
     } catch (err) {
+      lastStorageError = 'Lỗi kết nối PostgreSQL: ' + err.message;
       console.error('[Storage] PostgreSQL init failed, falling back:', err.message);
-      pgPool = null;
+      if (pgPool) {
+        pgPool.end().catch(() => {});
+        pgPool = null;
+      }
     }
   }
 
@@ -706,6 +742,38 @@ function getOnlineDeviceCount() {
   return sseClients.size;
 }
 
+function getManagerIds() {
+  return (db.users || []).filter(u => isManagerRole(u.roleType) && u.active !== false).map(u => u.id);
+}
+
+function queueNotifications(recipientIds, actor, info) {
+  if (!Array.isArray(db.notifications)) db.notifications = [];
+  const unique = Array.from(new Set((recipientIds || []).filter(id => id && id !== actor.id)));
+  const created = [];
+  for (const recipientId of unique) {
+    const userExists = db.users.some(u => u.id === recipientId && u.active !== false);
+    if (!userExists) continue;
+    const item = {
+      id: 'ntf-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+      recipientId,
+      actorId: actor.id,
+      actorName: actor.name,
+      type: info.type || 'info',
+      taskId: info.taskId || '',
+      title: info.title || 'Thông báo mới',
+      message: info.message || '',
+      read: false,
+      createdAt: nowIso()
+    };
+    db.notifications.unshift(item);
+    created.push(item);
+  }
+  if (db.notifications.length > 300) {
+    db.notifications = db.notifications.slice(0, 300);
+  }
+  return created;
+}
+
 async function commitAndBroadcast(meta) {
   db.revision = Number(db.revision || 1) + 1;
   await persistDb();
@@ -720,9 +788,16 @@ async function commitAndBroadcast(meta) {
     onlineDevices: getOnlineDeviceCount(),
     ts: Date.now()
   })}\n\n`;
+  const newNotifs = Array.isArray(meta.notifications) ? meta.notifications : [];
   for (const client of sseClients) {
     try {
       client.res.write(payload);
+      // Push targeted personal interaction notifications directly to recipient devices
+      for (const n of newNotifs) {
+        if (n.recipientId === client.userId) {
+          client.res.write(`data: ${JSON.stringify({ type: 'notification', notification: n, ts: Date.now() })}\n\n`);
+        }
+      }
     } catch {
       sseClients.delete(client);
     }
@@ -948,6 +1023,7 @@ async function handleApi(req, res, urlObj) {
     const visibleTasks = isMgr || (db.settings && db.settings.employeeSeeCompanyTasks)
       ? db.tasks
       : db.tasks.filter(t => t.assigneeId === currentUser.id || t.createdBy === currentUser.id);
+    const myNotifications = (db.notifications || []).filter(n => n.recipientId === currentUser.id).slice(0, 60);
 
     return sendJson(res, 200, {
       unchanged: false,
@@ -959,12 +1035,40 @@ async function handleApi(req, res, urlObj) {
       users: db.users.map(u => sanitizeUser(u, isMgr || u.id === currentUser.id)),
       tasks: visibleTasks,
       activities: db.activities.slice(0, 35),
+      notifications: myNotifications,
+      unreadNotificationCount: myNotifications.filter(n => !n.read).length,
       settings: db.settings,
       zaloConfig: db.zaloConfig,
       zaloLogs: db.zaloLogs.slice(0, 30),
       onlineUserIds: getOnlineUserIds(),
       onlineDevices: getOnlineDeviceCount()
     });
+  }
+
+  // --- NOTIFICATIONS READ ENDPOINTS ---
+  if (pathname === '/api/notifications/read-all' && method === 'POST') {
+    let changed = false;
+    for (const n of (db.notifications || [])) {
+      if (n.recipientId === currentUser.id && !n.read) {
+        n.read = true;
+        changed = true;
+      }
+    }
+    if (changed) {
+      await commitAndBroadcast({ reason: 'notifications_read', actorId: currentUser.id, actorName: currentUser.name });
+    }
+    return sendJson(res, 200, { ok: true, revision: db.revision });
+  }
+
+  const notifReadMatch = pathname.match(/^\/api\/notifications\/([^/]+)\/read$/);
+  if (notifReadMatch && method === 'POST') {
+    const nid = decodeURIComponent(notifReadMatch[1]);
+    const item = (db.notifications || []).find(n => n.id === nid && n.recipientId === currentUser.id);
+    if (item && !item.read) {
+      item.read = true;
+      await commitAndBroadcast({ reason: 'notification_read', actorId: currentUser.id, actorName: currentUser.name });
+    }
+    return sendJson(res, 200, { ok: true, revision: db.revision });
   }
 
   // --- CREATE TASK ---
@@ -1009,7 +1113,18 @@ async function handleApi(req, res, urlObj) {
 
     db.tasks.unshift(newTask);
     addActivity(currentUser.id, `tạo công việc mới ${newTask.id}: ${newTask.title}`);
-    await commitAndBroadcast({ reason: 'task_created', actorId: currentUser.id, actorName: currentUser.name, taskId: newTask.id });
+
+    const createdNotifs = queueNotifications(
+      [newTask.assigneeId],
+      currentUser,
+      {
+        type: 'task_assigned',
+        taskId: newTask.id,
+        title: 'Được giao công việc mới',
+        message: `${currentUser.name} đã giao cho bạn [${newTask.id}] ${newTask.title}`
+      }
+    );
+    await commitAndBroadcast({ reason: 'task_created', actorId: currentUser.id, actorName: currentUser.name, taskId: newTask.id, notifications: createdNotifs });
     return sendJson(res, 201, { task: newTask, revision: db.revision });
   }
 
@@ -1030,6 +1145,11 @@ async function handleApi(req, res, urlObj) {
       catch { return sendJson(res, 400, { error: 'Dữ liệu cập nhật không hợp lệ' }); }
 
       const prevStatus = task.status;
+      const prevAssigneeId = task.assigneeId;
+      const prevDueDate = task.dueDate;
+      const prevPriority = task.priority;
+      const prevAttachCount = Array.isArray(task.attachments) ? task.attachments.length : 0;
+
       if (body.status && ['todo', 'in_progress', 'review', 'done'].includes(body.status)) {
         if (body.status === 'done' && !isMgr && db.settings && db.settings.requireManagerApproval) {
           return sendJson(res, 403, { error: 'Cần một trong 03 Quản lý phê duyệt để chuyển sang Hoàn thành. Hãy chọn Chờ duyệt.' });
@@ -1085,16 +1205,93 @@ async function handleApi(req, res, urlObj) {
         db.tasks.unshift(spawnedTask);
       }
 
+      const statusLabels = { todo: 'Cần làm', in_progress: 'Đang thực hiện', review: 'Chờ duyệt', done: 'Hoàn thành' };
+      const createdNotifs = [];
+
+      // 1. Reassignment notification
+      if (prevAssigneeId !== task.assigneeId) {
+        createdNotifs.push(...queueNotifications([task.assigneeId], currentUser, {
+          type: 'task_assigned',
+          taskId: task.id,
+          title: 'Được giao công việc mới',
+          message: `${currentUser.name} đã chuyển giao cho bạn [${task.id}] ${task.title}`
+        }));
+        if (prevAssigneeId) {
+          const newEmp = db.users.find(u => u.id === task.assigneeId);
+          createdNotifs.push(...queueNotifications([prevAssigneeId], currentUser, {
+            type: 'task_reassigned',
+            taskId: task.id,
+            title: 'Đã bàn giao công việc',
+            message: `${currentUser.name} đã chuyển [${task.id}] sang cho ${newEmp ? newEmp.name : 'nhân sự khác'}`
+          }));
+        }
+      }
+
+      // 2. Status transition notifications (review / approved / rejected / changed)
+      if (prevStatus !== task.status) {
+        if (task.status === 'review') {
+          createdNotifs.push(...queueNotifications(getManagerIds(), currentUser, {
+            type: 'task_review_requested',
+            taskId: task.id,
+            title: 'Có công việc chờ duyệt',
+            message: `${currentUser.name} đã gửi duyệt [${task.id}] ${task.title}`
+          }));
+        } else if (task.status === 'done') {
+          createdNotifs.push(...queueNotifications([task.assigneeId], currentUser, {
+            type: 'task_approved',
+            taskId: task.id,
+            title: 'Công việc đã được duyệt hoàn thành',
+            message: `${currentUser.name} đã phê duyệt hoàn thành [${task.id}] ${task.title}`
+          }));
+        } else if (prevStatus === 'review' && task.status === 'in_progress') {
+          createdNotifs.push(...queueNotifications([task.assigneeId], currentUser, {
+            type: 'task_rejected',
+            taskId: task.id,
+            title: 'Công việc được trả lại chỉnh sửa',
+            message: `${currentUser.name} yêu cầu bổ sung/chỉnh sửa [${task.id}] ${task.title}`
+          }));
+        } else {
+          const targets = isMgr ? [task.assigneeId] : (task.createdBy ? [task.createdBy] : getManagerIds());
+          createdNotifs.push(...queueNotifications(targets, currentUser, {
+            type: 'status_changed',
+            taskId: task.id,
+            title: 'Thay đổi trạng thái công việc',
+            message: `${currentUser.name} chuyển [${task.id}] sang "${statusLabels[task.status] || task.status}"`
+          }));
+        }
+      }
+
+      // 3. New attachment / proof photo notification
+      const nextAttachCount = Array.isArray(task.attachments) ? task.attachments.length : 0;
+      if (nextAttachCount > prevAttachCount) {
+        const targets = isMgr ? [task.assigneeId] : getManagerIds();
+        createdNotifs.push(...queueNotifications(targets, currentUser, {
+          type: 'photo_uploaded',
+          taskId: task.id,
+          title: 'Có ảnh nghiệm thu mới',
+          message: `${currentUser.name} vừa tải ảnh nghiệm thu lên [${task.id}] ${task.title}`
+        }));
+      }
+
+      // 4. Manager changed due date or priority
+      if (isMgr && !body.silent && (prevDueDate !== task.dueDate || prevPriority !== task.priority) && prevStatus === task.status && prevAssigneeId === task.assigneeId) {
+        createdNotifs.push(...queueNotifications([task.assigneeId], currentUser, {
+          type: 'task_updated',
+          taskId: task.id,
+          title: 'Cập nhật yêu cầu công việc',
+          message: `${currentUser.name} vừa cập nhật hạn chót/ưu tiên của [${task.id}] ${task.title}`
+        }));
+      }
+
       if (!body.silent) {
         if (prevStatus !== task.status) {
-          const statusLabels = { todo: 'Cần làm', in_progress: 'Đang thực hiện', review: 'Chờ duyệt', done: 'Hoàn thành' };
           addActivity(currentUser.id, `chuyển ${task.id} sang ${statusLabels[task.status] || task.status}`);
         } else {
           addActivity(currentUser.id, `cập nhật công việc ${task.id}`);
         }
       }
 
-      await commitAndBroadcast({ reason: 'task_updated', actorId: currentUser.id, actorName: currentUser.name, taskId: task.id });
+      await commitAndBroadcast({ reason: 'task_updated', actorId: currentUser.id, actorName: currentUser.name, taskId: task.id, notifications: createdNotifs });
       return sendJson(res, 200, { task, spawnedTask, revision: db.revision });
     }
 
@@ -1102,9 +1299,17 @@ async function handleApi(req, res, urlObj) {
       if (!isMgr) {
         return sendJson(res, 403, { error: 'Chỉ Ban Quản lý mới có quyền xóa công việc' });
       }
+      const deletedTitle = task.title;
+      const deletedAssignee = task.assigneeId;
       db.tasks = db.tasks.filter(t => t.id !== taskId);
       addActivity(currentUser.id, `xóa công việc ${taskId}`);
-      await commitAndBroadcast({ reason: 'task_deleted', actorId: currentUser.id, actorName: currentUser.name, taskId });
+      const delNotifs = queueNotifications([deletedAssignee], currentUser, {
+        type: 'task_deleted',
+        taskId: '',
+        title: 'Công việc đã bị hủy',
+        message: `${currentUser.name} đã xóa công việc [${taskId}] ${deletedTitle}`
+      });
+      await commitAndBroadcast({ reason: 'task_deleted', actorId: currentUser.id, actorName: currentUser.name, taskId, notifications: delNotifs });
       return sendJson(res, 200, { ok: true, revision: db.revision });
     }
   }
@@ -1124,11 +1329,22 @@ async function handleApi(req, res, urlObj) {
     if (!text) return sendJson(res, 400, { error: 'Nội dung bình luận trống' });
 
     if (!Array.isArray(task.comments)) task.comments = [];
+    const participants = task.comments.map(c => c.authorId);
     const comment = { id: 'cm-' + Date.now(), authorId: currentUser.id, text, createdAt: nowIso() };
     task.comments.push(comment);
     task.updatedAt = nowIso();
     addActivity(currentUser.id, `bình luận trong ${task.id}`);
-    await commitAndBroadcast({ reason: 'comment_added', actorId: currentUser.id, actorName: currentUser.name, taskId: task.id });
+
+    const recipients = [task.assigneeId, task.createdBy, ...participants];
+    if (!isMgr) recipients.push(...getManagerIds());
+    const preview = text.length > 90 ? text.slice(0, 90) + '…' : text;
+    const cmNotifs = queueNotifications(recipients, currentUser, {
+      type: 'comment',
+      taskId: task.id,
+      title: `Tin nhắn mới trong ${task.id}`,
+      message: `${currentUser.name}: "${preview}"`
+    });
+    await commitAndBroadcast({ reason: 'comment_added', actorId: currentUser.id, actorName: currentUser.name, taskId: task.id, notifications: cmNotifs });
     return sendJson(res, 201, { comment, task, revision: db.revision });
   }
 
